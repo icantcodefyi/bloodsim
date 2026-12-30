@@ -1,0 +1,6 @@
+.android-sdk/
+.avd/
+vm/
+out/
+.blood/
+*.img

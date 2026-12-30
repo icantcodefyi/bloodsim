@@ -1,0 +1,168 @@
+/// Snapshots: a flat state block, the GIC blob, a sparse RAM file and APFS clones of the disks.
+/// Restore maps RAM copy-on-write, so its cost does not grow with guest memory.
+namespace vmm
+
+/// Per-CPU register area inside the state block, 0x800 bytes each.
+const M_REGS: u64 = 0x8000
+const R_SIMD: u64 = 0x200
+const R_SYS: u64 = 0x400
+const R_ICC: u64 = 0x600
+const PAGE: u64 = 16384
+
+const SYS_REGS: [u16; 38] = [
+    0x8012u16, 0xc080u16, 0xc082u16, 0xc100u16, 0xc101u16, 0xc102u16, 0xc108u16, 0xc109u16, 0xc10au16, 0xc10bu16,
+    0xc110u16, 0xc111u16, 0xc112u16, 0xc113u16, 0xc118u16, 0xc119u16, 0xc200u16, 0xc201u16, 0xc208u16, 0xc288u16,
+    0xc289u16, 0xc290u16, 0xc300u16, 0xc3a0u16, 0xc510u16, 0xc518u16, 0xc600u16, 0xc681u16, 0xc684u16, 0xc708u16,
+    0xd000u16, 0xde82u16, 0xde83u16, 0xdf1au16, 0xdf19u16, 0xe208u16, 0x8010u16, 0xc005u16,
+]
+const ICC_REGS: [u16; 9] = [0xc665u16, 0xc230u16, 0xc643u16, 0xc644u16, 0xc648u16, 0xc663u16, 0xc664u16, 0xc666u16, 0xc667u16]
+
+@repr(transparent) @derive(Copy)
+pub struct Vector { v: simd<u8, 16> }
+
+pub shareable extern service HvSnap {
+    fn get_simd(vcpu: u64, reg: u32, out: u64) -> i32 = "hv_vcpu_get_simd_fp_reg"
+    fn set_simd(vcpu: u64, reg: u32, v: Vector) -> i32 = "hv_vcpu_set_simd_fp_reg"
+    fn get_icc(vcpu: u64, reg: u16, mut v: u64) -> i32 = "hv_gic_get_icc_reg"
+    fn set_icc(vcpu: u64, reg: u16, v: u64) -> i32 = "hv_gic_set_icc_reg"
+    fn gic_state() -> u64 = "hv_gic_state_create"
+    fn gic_size(s: u64, mut n: u64) -> i32 = "hv_gic_state_get_size"
+    fn gic_data(s: u64, out: u64) -> i32 = "hv_gic_state_get_data"
+    fn gic_restore(data: u64, n: u64) -> i32 = "hv_gic_set_state"
+    fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "clonefile"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn ftruncate(fd: i32, n: i64) -> i32 = "ftruncate"
+    fn memcmp(a: u64, b: u64, n: u64) -> i32 = "memcmp"
+}
+
+/// Runs on the CPU's own thread, as Hypervisor.framework requires.
+pub fn save_cpu(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap } {
+    let a = m + M_REGS + cpu * 0x800
+    for i in 0..35u64 { w64(a + 8 * i, get(vcpu, i)) }
+    for i in 0..32u64 { let _ = HvSnap.get_simd(vcpu, i.to_u32(), a + R_SIMD + 16 * i) }
+    for i in 0..38u64 {
+        let v: u64 = 0
+        let _ = Hv.get_sys(vcpu, SYS_REGS[i], mut v)
+        w64(a + R_SYS + 8 * i, v)
+    }
+    for i in 0..9u64 {
+        let v: u64 = 0
+        let _ = HvSnap.get_icc(vcpu, ICC_REGS[i], mut v)
+        w64(a + R_ICC + 8 * i, v)
+    }
+}
+
+pub fn load_cpu(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap } {
+    let a = m + M_REGS + cpu * 0x800
+    for i in 0..35u64 { set(vcpu, i, r64(a + 8 * i)) }
+    for i in 0..32u64 {
+        let v: Vector = std.ffi.Ptr.from_raw<Vector>(a + R_SIMD + 16 * i).read()
+        let _ = HvSnap.set_simd(vcpu, i.to_u32(), v)
+    }
+    for i in 0..38u64 { let _ = Hv.set_sys(vcpu, SYS_REGS[i], r64(a + R_SYS + 8 * i)) }
+    for i in 0..9u64 { let _ = HvSnap.set_icc(vcpu, ICC_REGS[i], r64(a + R_ICC + 8 * i)) }
+}
+
+/// Stops every CPU at an instruction boundary with its registers saved.
+pub fn pause(m: u64) needs { std.Unsafe, Hv, Os } {
+    w64(m + M_PAUSED, 0)
+    w64(m + M_PAUSE, 1)
+    Os.barrier()
+    let n = r64(m + M_NCPU)
+    let _ = Hv.vcpus_exit(m + M_VCPUS, n.to_u32())
+    while r64(m + M_PAUSED) < n {
+        let _ = Os.usleep(20)
+        Os.barrier()
+    }
+}
+
+pub fn resume(m: u64) needs { std.Unsafe, Os } {
+    Os.barrier()
+    w64(m + M_PAUSE, 0)
+    Os.barrier()
+}
+
+/// Called by a CPU thread that sees the pause flag.
+pub fn park(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
+    save_cpu(m, cpu, vcpu)
+    Os.lock(m + M_LOCK)
+    w64(m + M_PAUSED, r64(m + M_PAUSED) + 1)
+    Os.unlock(m + M_LOCK)
+    while r64(m + M_PAUSE) != 0 {
+        let _ = Os.usleep(50)
+        Os.barrier()
+    }
+}
+
+priv fn open_out(path: str) -> i32 needs { Os } fails { Bad } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { what: "bad path" } }
+        let fd = Os.open(p, 0x601, 0o600)
+        if fd < 0 { fail Bad { what: "cannot create $path" } }
+        fd
+    }
+}
+
+priv fn put_all(fd: i32, from: u64, n: u64) needs { Os } fails { Bad } {
+    let at: u64 = 0
+    while at < n {
+        let left = n - at
+        let k = Os.write(fd, from + at, if left > 0x4000000 { 0x4000000 } else { left })
+        if k <= 0 { fail Bad { what: "snapshot write failed" } }
+        at += k.to_u64()
+    }
+}
+
+/// Replaces `to` with an APFS clone of `from`.
+pub fn clone_file(from: str, to: str) needs { HvSnap } fails { Bad } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(from) catch { _ => fail Bad { what: "bad path" } }
+        let b = std.ffi.CStr.from_str(to) catch { _ => fail Bad { what: "bad path" } }
+        let _ = HvSnap.unlink(b)
+        if HvSnap.clonefile(a, b, 0) != 0 { fail Bad { what: "cannot clone $from" } }
+    }
+}
+
+pub const WRITABLE: [str; 3] = ["cache", "userdata", "metadata"]
+
+pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os } fails { Bad } {
+    pause(m)
+    defer resume(m)
+    for s in 0..32u64 { Os.lock(dev_at(m, s) + D_LOCK) }
+    defer unlock_all(m)
+    w64(m + M_CNT, Os.ticks() - r64(m + M_VTOFF))
+    let gs = HvSnap.gic_state()
+    let n: u64 = 0
+    if gs == 0 || HvSnap.gic_size(gs, mut n) != 0 { fail Bad { what: "cannot read GIC state" } }
+    let blob = Os.mmap(0, n, 3, 0x1002, -1, 0)
+    if HvSnap.gic_data(gs, blob) != 0 { fail Bad { what: "cannot read GIC state" } }
+    let fd = open_out("$dir/snap/gic.bin")?
+    put_all(fd, blob, n)?
+    let _ = Os.close(fd)
+    let fd2 = open_out("$dir/snap/state.bin")?
+    put_all(fd2, m, STATE_SIZE)?
+    let _ = Os.close(fd2)
+    for name in WRITABLE { clone_file("$dir/live/$name.img", "$dir/snap/$name.img")? }
+
+    let ram = r64(m + M_RAM)
+    let size = r64(m + M_RAM_SIZE)
+    let out = open_out("$dir/snap/ram.new")?
+    let _ = HvSnap.ftruncate(out, size.to_i64())
+    let at: u64 = 0
+    while at < size {
+        while at < size && blank(ram + at) { at += PAGE }
+        let from = at
+        while at < size && !blank(ram + at) { at += PAGE }
+        if at > from {
+            let _ = Os.lseek(out, from.to_i64(), 0)
+            put_all(out, ram + from, at - from)?
+        }
+    }
+    let _ = Os.close(out)
+    clone_file("$dir/snap/ram.new", "$dir/snap/ram.bin")?
+}
+
+/// True when a page is all zero: its first word is zero and it equals itself shifted by a word.
+priv fn blank(p: u64) -> bool needs { std.Unsafe, HvSnap } { r64(p) == 0 && HvSnap.memcmp(p, p + 8, PAGE - 8) == 0 }
+
+priv fn unlock_all(m: u64) needs { Os } { for s in 0..32u64 { Os.unlock(dev_at(m, s) + D_LOCK) } }

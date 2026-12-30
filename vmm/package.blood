@@ -1,0 +1,8 @@
+Package {
+    name: "vmm"
+    entry: "vmm.main"
+    ffi: Ffi {
+        symbols: ["hv_*", "mmap", "munmap", "msync", "memcpy", "memset", "open", "close", "read", "write", "ftruncate", "lseek", "poll", "pipe", "usleep", "arc4random_buf", "OSMemoryBarrier", "os_unfair_lock_lock", "os_unfair_lock_unlock", "mach_absolute_time", "pthread_set_qos_class_self_np", "os_release", "socket", "bind", "listen", "accept", "setsockopt", "_exit", "pthread_create", "bloodsim_thread", "time", "clonefile", "unlink", "memcmp", "nanosleep", "rename"]
+        macos: Link { frameworks: ["Hypervisor"] }
+    }
+}

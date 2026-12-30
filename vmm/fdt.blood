@@ -1,0 +1,154 @@
+/// A flattened device tree writer.
+namespace vmm
+
+pub struct Fdt { body: std.bytes.Bytes, names: std.bytes.Bytes }
+
+pub fn Fdt.new() -> Fdt { Fdt { body: std.bytes.Bytes.new(), names: std.bytes.Bytes.new() } }
+
+priv fn Fdt.pad(mut f: Fdt) { while f.body.len() % 4 != 0 { f.body.push_byte(0) } }
+
+pub fn Fdt.begin(mut f: Fdt, name: str) {
+    f.body.push_u32_be(1)
+    f.body.push_str(name)
+    f.body.push_byte(0)
+    f.pad()
+}
+
+pub fn Fdt.end(mut f: Fdt) { f.body.push_u32_be(2) }
+
+pub fn Fdt.raw(mut f: Fdt, name: str, v: [u8]) {
+    f.body.push_u32_be(3)
+    f.body.push_u32_be(v.len().to_u32())
+    f.body.push_u32_be(f.names.len().to_u32())
+    f.names.push_str(name)
+    f.names.push_byte(0)
+    f.body.push_bytes(v)
+    f.pad()
+}
+
+pub fn Fdt.cells(mut f: Fdt, name: str, v: [u32]) {
+    let b = std.bytes.Bytes.new()
+    for x in v { b.push_u32_be(x) }
+    f.raw(name, b.view_of())
+}
+
+/// `\n` in `s` separates the entries of a string list.
+pub fn Fdt.text(mut f: Fdt, name: str, s: str) {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c == '\n' { 0 } else { c })
+    }
+    b.push_byte(0)
+    f.raw(name, b.view_of())
+}
+
+pub fn Fdt.flag(mut f: Fdt, name: str) { f.cells(name, []) }
+
+pub fn Fdt.finish(mut f: Fdt) -> std.bytes.Bytes {
+    f.body.push_u32_be(9)
+    let out = std.bytes.Bytes.new()
+    let body_len = f.body.len().to_u32()
+    let names_len = f.names.len().to_u32()
+    out.push_u32_be(0xd00dfeedu32)
+    out.push_u32_be(56u32 + body_len + names_len)
+    out.push_u32_be(56)
+    out.push_u32_be(56u32 + body_len)
+    out.push_u32_be(40)
+    out.push_u32_be(17)
+    out.push_u32_be(16)
+    out.push_u32_be(0)
+    out.push_u32_be(names_len)
+    out.push_u32_be(body_len)
+    out.push_u64_be(0)
+    out.push_u64_be(0)
+    out.push_bytes(f.body.view_of())
+    out.push_bytes(f.names.view_of())
+    out
+}
+
+priv fn device(mut f: Fdt, kind: str, compat: str, base: u32, size: u32, spi: u32, trigger: u32) {
+    f.begin("$kind@${base}")
+    f.text("compatible", compat)
+    f.cells("reg", [0, base, 0, size])
+    f.cells("interrupts", [0, spi, trigger])
+}
+
+pub fn board_dtb(cpus: u64, ram: u64, cmdline: str, initrd: u64, initrd_end: u64, slots: [u64], seed: [u32]) -> std.bytes.Bytes {
+    let f = Fdt.new()
+    f.begin("")
+    f.cells("interrupt-parent", [1])
+    f.cells("#address-cells", [2])
+    f.cells("#size-cells", [2])
+    f.text("compatible", "linux,ranchu")
+    f.begin("psci")
+    f.text("compatible", "arm,psci-1.0\narm,psci-0.2")
+    f.text("method", "hvc")
+    f.end()
+    f.begin("cpus")
+    f.cells("#address-cells", [1])
+    f.cells("#size-cells", [0])
+    for i in 0..cpus {
+        f.begin("cpu@$i")
+        f.text("device_type", "cpu")
+        f.text("compatible", "arm,armv8")
+        f.text("enable-method", "psci")
+        f.cells("reg", [i.to_u32()])
+        f.end()
+    }
+    f.end()
+    f.begin("memory")
+    f.text("device_type", "memory")
+    f.cells("reg", [0, 0x40000000, (ram >> 32).to_u32(), ram.to_u32()])
+    f.end()
+    f.begin("intc")
+    f.text("compatible", "arm,gic-v3")
+    f.cells("phandle", [1])
+    f.cells("#interrupt-cells", [3])
+    f.flag("interrupt-controller")
+    f.cells("reg", [0, GICD.to_u32(), 0, 0x10000, 0, GICR.to_u32(), 0, (cpus * 0x20000).to_u32()])
+    f.end()
+    f.begin("timer")
+    f.text("compatible", "arm,armv8-timer")
+    f.flag("always-on")
+    f.cells("interrupts", [1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4])
+    f.end()
+    f.begin("apb-pclk")
+    f.text("compatible", "fixed-clock")
+    f.cells("#clock-cells", [0])
+    f.cells("clock-frequency", [24000000])
+    f.cells("phandle", [2])
+    f.end()
+    device(mut f, "pl011", "arm,pl011\narm,primecell", UART.to_u32(), 0x1000, 1, 4)
+    f.cells("clocks", [2, 2])
+    f.text("clock-names", "uartclk\napb_pclk")
+    f.end()
+    device(mut f, "pl031", "arm,pl031\narm,primecell", RTC.to_u32(), 0x1000, 2, 4)
+    f.cells("clocks", [2])
+    f.text("clock-names", "apb_pclk")
+    f.end()
+    for s in slots {
+        f.begin("virtio_mmio@${std.text.show(s)}")
+        f.text("compatible", "virtio,mmio")
+        f.cells("reg", [0, (VIRTIO + s * 0x200).to_u32(), 0, 0x200])
+        f.cells("interrupts", [0, (0x20 + s).to_u32(), 1])
+        f.flag("dma-coherent")
+        f.end()
+    }
+    f.begin("chosen")
+    f.text("bootargs", cmdline)
+    f.text("stdout-path", "/pl011@${UART.to_u32()}")
+    f.cells("kaslr-seed", seed[0..2])
+    f.cells("rng-seed", seed[2..18])
+    f.cells("linux,initrd-start", [0, initrd.to_u32()])
+    f.cells("linux,initrd-end", [0, initrd_end.to_u32()])
+    f.end()
+    f.begin("firmware")
+    f.begin("android")
+    f.text("compatible", "android,firmware")
+    f.text("hardware", "ranchu")
+    f.end()
+    f.end()
+    f.end()
+    f.finish()
+}

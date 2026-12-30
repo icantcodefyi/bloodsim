@@ -1,0 +1,240 @@
+/// bloodsim: an Android virtual machine monitor for Apple silicon.
+namespace vmm
+
+pub const RAM: u64 = 0x40000000
+pub const GICD: u64 = 0x08000000
+pub const UART: u64 = 0x09000000
+pub const RTC: u64 = 0x09010000
+pub const VIRTIO: u64 = 0x0a000000
+pub const GICR: u64 = 0x10000000
+
+/// Machine-state block layout.
+pub const STATE_SIZE: u64 = 0x40000
+pub const M_RAM: u64 = 0
+pub const M_RAM_SIZE: u64 = 8
+pub const M_NCPU: u64 = 16
+pub const M_VTOFF: u64 = 24
+pub const M_PIPE: u64 = 32
+pub const M_SERIAL: u64 = 48
+pub const M_PORT: u64 = 56
+pub const M_LOCK: u64 = 64
+pub const M_CREATED: u64 = 72
+pub const M_GO: u64 = 80
+pub const M_RESTORED: u64 = 88
+pub const M_PAUSE: u64 = 96
+pub const M_PAUSED: u64 = 104
+/// Guest counter value at the snapshot.
+pub const M_CNT: u64 = 112
+pub const M_VCPUS: u64 = 0x80
+pub const M_CPUS: u64 = 0x100
+pub const M_UART: u64 = 0x400
+pub const M_PRIMECELL: u64 = 0x600
+pub const M_CONNS: u64 = 0x1000
+
+struct Bad { what: str }
+
+priv fn check(rc: i32, what: str) fails { Bad } { if rc != 0 { fail Bad { what: "$what failed ($rc)" } } }
+
+/// Maps a whole file; `shared` writes reach the file. Returns (address, size).
+priv fn map_file(path: str, shared: bool, fixed: u64) -> (u64, u64) needs { Os } fails { Bad } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { what: "bad path" } }
+        let fd = Os.open(p, if shared { 2 } else { 0 }, 0)
+        if fd < 0 { fail Bad { what: "cannot open $path" } }
+        let size = Os.lseek(fd, 0, 2).to_u64()
+        let a = Os.mmap(fixed, size, 3, (if shared { 1 } else { 2 }) + (if fixed != 0 { 0x10 } else { 0 }), fd, 0)
+        let _ = Os.close(fd)
+        if a == 0xffffffffffffffff { fail Bad { what: "cannot map $path" } }
+        (a, size)
+    }
+}
+
+priv fn add_dev(m: u64, slot: u64, id: u64, features: u64, queues: u64) needs { std.Unsafe } {
+    let d = dev_at(m, slot)
+    w64(d + D_ID, id)
+    w64(d + D_FEAT, features | F_VERSION_1)
+    w64(d + D_NQ, queues)
+}
+
+priv fn add_disk(m: u64, slot: u64, path: str, ro: bool) needs { std.Unsafe, Os } fails { Bad } {
+    let (a, size) = map_file(path, !ro, 0)?
+    let d = dev_at(m, slot)
+    // SEG_MAX | BLK_SIZE | FLUSH, plus RO.
+    add_dev(m, slot, 2, 0x244 | F_INDIRECT | (if ro { 0x20 } else { 0 }), 1)
+    w64(d + D_DATA, a)
+    w64(d + D_SIZE, size)
+    w64(d + D_CONFIG, size / 512)
+    w32(d + D_CONFIG + 12, 254)
+    w32(d + D_CONFIG + 20, 512)
+}
+
+/// Appends an Android bootconfig block to the initrd, as a bootloader would.
+priv fn with_bootconfig(mut rd: std.bytes.Bytes, cfg: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(cfg)
+    b.push_byte(0)
+    while (rd.len() + b.len()) % 4 != 0 { b.push_byte(0) }
+    let sum: u32 = 0
+    for x in b.view_of() { sum = sum.wrapping_add(x.to_u32()) }
+    rd.push_bytes(b.view_of())
+    rd.push_u32_le(b.len().to_u32())
+    rd.push_u32_le(sum)
+    rd.push_str("#BOOTCONFIG\n")
+}
+
+/// Loads the kernel, initrd and device tree and describes the devices.
+priv fn cold(m: u64, mem: u64, dir: str, cpus: u64, ram: u64) needs { std.Unsafe, HvSnap, Os, std.sys.Fs } fails { Bad, std.sys.IoError, std.Malformed } {
+    copy_in(m + M_SERIAL, "blood")
+    let ids: [u32; 16] = [0x11, 0x10, 0x14, 0, 0x0d, 0xf0, 0x05, 0xb1, 0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1]
+    for i in 0..16u64 { w32(m + M_PRIMECELL + 4 * i, ids[i].to_u64()) }
+    let _ = map_file("$dir/Image", false, mem + 0x200000)?
+    let rd = std.bytes.Bytes.from_vec(std.sys.Fs.read("$dir/ramdisk.img")?)
+    with_bootconfig(mut rd, std.sys.Fs.read_text("$dir/bootconfig.txt")?)
+    copy_in(mem + 0x8000000, rd.view_of())
+
+    let slots: Vec<u64> = [0, 0x19, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f]
+    add_dev(m, 0, 19, 0, 3)
+    w64(dev_at(m, 0) + D_CONFIG, 3)
+    add_dev(m, 0x19, 4, 0, 1)
+    for i in 0..5u64 { add_dev(m, 0x1b + i, 2, 0, 1) }
+
+    let cmdline = std.sys.Fs.read_text("$dir/cmdline.txt")?
+    let seed: Vec<u32> = []
+    for i in 0..18u64 {
+        Os.random(m + 0x800, 4)
+        seed.push(r32(m + 0x800).to_u32())
+    }
+    let dtb = board_dtb(cpus, ram, cmdline.trim(), 0x48000000, 0x48000000 + rd.len(), slots.view_of(), seed.view_of())
+    copy_in(mem + 0x7e00000, dtb.view_of())
+    w64(m + M_CPUS + 8, RAM + 0x200000)
+    w64(m + M_CPUS + 16, RAM + 0x7e00000)
+    w64(m + M_CPUS, 1)
+}
+
+/// Brings a saved state block back; host pointers and handles are rebuilt afterwards.
+priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fails { Bad } {
+    let (saved, n) = map_file("$dir/snap/state.bin", false, 0)?
+    if n != STATE_SIZE { fail Bad { what: "snapshot is from another version" } }
+    let _ = Os.memcpy(m, saved, n)
+    let _ = map_file("$dir/snap/ram.bin", false, mem)?
+    for s in 0..32u64 { w64(dev_at(m, s) + D_LOCK, 0) }
+    for i in 0..64u64 { w64(m + M_CONNS + i * 0x40 + 16, 0) }
+    for i in 0..0x40u64 / 8 { w64(m + M_VCPUS + 8 * i, 0) }
+    w64(m + M_LOCK, 0)
+    w64(m + M_CREATED, 0)
+    w64(m + M_GO, 0)
+    w64(m + M_PAUSE, 0)
+    w64(m + M_RESTORED, 1)
+}
+
+priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads } fails { Bad, std.sys.IoError, std.Malformed } {
+    let t0 = Os.ticks()
+    let m = Os.mmap(0, STATE_SIZE, 3, 0x1002, -1, 0)
+    let mem = Os.mmap(0, ram, 3, 0x1002, -1, 0)
+    w64(m + M_RAM, mem)
+    w64(m + M_RAM_SIZE, ram)
+    std.sys.Fs.make_dir_all("$dir/live")?
+    std.sys.Fs.make_dir_all("$dir/snap")?
+    if restore {
+        warm(m, mem, dir)?
+        for name in WRITABLE { clone_file("$dir/snap/$name.img", "$dir/live/$name.img")? }
+    } else {
+        cold(m, mem, dir, cpus, ram)?
+        for name in WRITABLE {
+            if !std.sys.Fs.exists("$dir/live/$name.img")? { clone_file("$dir/$name.img", "$dir/live/$name.img")? }
+        }
+        w64(m + M_NCPU, cpus)
+    }
+    w64(m + M_RAM, mem)
+    w64(m + M_PORT, port)
+    let _ = Os.pipe(m + M_PIPE)
+    add_disk(m, 0x1b, "$dir/system.img", true)?
+    add_disk(m, 0x1c, "$dir/live/cache.img", false)?
+    add_disk(m, 0x1d, "$dir/live/userdata.img", false)?
+    add_disk(m, 0x1e, "$dir/live/metadata.img", false)?
+    add_disk(m, 0x1f, "$dir/vendor.img", true)?
+
+    check(Hv.vm_create(0), "hv_vm_create")?
+    let cfg = Hv.gic_config_create()
+    check(Hv.gic_set_dist(cfg, GICD), "gic distributor")?
+    check(Hv.gic_set_redist(cfg, GICR), "gic redistributor")?
+    check(Hv.gic_create(cfg), "gic")?
+    check(Hv.vm_map(mem, RAM, ram, 7), "hv_vm_map")?
+    // The guest counter continues from where the snapshot stopped.
+    w64(m + M_VTOFF, Os.ticks() - r64(m + M_CNT))
+    let n = r64(m + M_NCPU)
+    for i in 0..n { spawn(m | i) }
+    while r64(m + M_CREATED) < n {
+        let _ = Os.usleep(20)
+        Os.barrier()
+    }
+    if restore {
+        let (blob, size) = map_file("$dir/snap/gic.bin", false, 0)?
+        check(HvSnap.gic_restore(blob, size), "hv_gic_set_state")?
+    }
+    Os.barrier()
+    w64(m + M_GO, 1)
+    Os.barrier()
+    spawn(m | T_VSOCK)
+    say("bloodsim: running after ${(Os.ticks() - t0) / 24} us (adb 127.0.0.1:$port)")
+    control(m, dir)
+}
+
+/// Reads one-word commands from stdin: `save`, `stop`, `stats`.
+priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os } {
+    let b = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+    while true {
+        let n = Os.read(0, b, 64)
+        if n <= 0 {
+            while true { let _ = Os.usleep(1000000) }
+        }
+        let c = r16(b)
+        if c == 0x6173 {
+            let t = Os.ticks()
+            try { save(m, dir)? } catch { Bad { what } => say("bloodsim: $what") }
+            say("bloodsim: saved in ${(Os.ticks() - t) / 24000} ms")
+        } else if c == 0x7473 && r8(b + 2) == 'o' { Os.exit(0) }
+        else {
+            let exits: u64 = 0
+            for i in 0..r64(m + M_NCPU) { exits += r64(m + M_CPUS + i * 0x20 + 24) }
+            say("bloodsim: exits=$exits")
+        }
+    }
+}
+
+const T_VSOCK: u64 = 100
+
+priv shareable extern service Threads {
+    @c_symbol("bloodsim_thread")
+    fn entry() -> std.ffi.CFn<fn(u64) -> u64>
+    fn create(mut tid: u64, attr: u64, start: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create"
+}
+
+/// Thread entry. The state block is page aligned, so the low bits of `arg` name the job.
+@c_fn("bloodsim_thread")
+pub fn bloodsim_thread(arg: u64) -> u64 {
+    provide { std.Unsafe, Hv, HvSnap, Os } {
+        let m = arg & ~0xfffu64
+        let job = arg & 0xfff
+        if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) } else { vcpu_main(m, job) }
+    }
+    0
+}
+
+priv fn spawn(arg: u64) needs { Threads } {
+    let tid: u64 = 0
+    let _ = Threads.create(mut tid, 0, Threads.entry(), arg)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Hv, HvSnap, Os, Threads } {
+        let a = std.os.args()
+        if a.len() < 1 { say("usage: bloodsim VM_DIR [ADB_PORT] [restore]"); return 2 }
+        let port = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 5601 } else { 5601 }
+        try { start(a[0], port, 4, 0x100000000, a.len() > 2 && a[2] == "restore")? } catch {
+            Bad { what } => { say("bloodsim: $what"); return 1 }
+            _ => { say("bloodsim: cannot read the VM directory"); return 1 }
+        }
+        0
+    }
+}

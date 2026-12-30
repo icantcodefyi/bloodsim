@@ -1,0 +1,198 @@
+/// virtio-vsock, used to expose the guest's adbd (vsock port 5555) as a local TCP port.
+namespace vmm
+
+/// Connection records: 64 of 0x40 bytes at m + M_CONNS.
+const C_FD: u64 = 0
+const C_HPORT: u64 = 8
+/// 0 free, 1 connecting, 2 open
+const C_STATE: u64 = 16
+const C_PEER_ALLOC: u64 = 24
+const C_PEER_FWD: u64 = 32
+const C_TX: u64 = 40
+const C_FWD: u64 = 48
+const CONNS: u64 = 64
+const ADB_PORT: u64 = 5555
+const BUF_ALLOC: u64 = 0x40000
+
+priv fn conn(m: u64, i: u64) -> u64 { m + M_CONNS + i * 0x40 }
+
+/// Sends one packet to the guest; false when the guest has no free receive buffer.
+priv fn send(m: u64, slot: u64, c: u64, op: u64, data: u64, len: u64) -> bool needs { std.Unsafe, Hv, Os } {
+    let d = dev_at(m, slot)
+    let q = d + D_QUEUES
+    let head = q_pop(m, q)
+    if head == 0xffffffff { return false }
+    let done: u64 = 0
+    q_walk(m, q, head) { h, cap, w =>
+        if w && done == 0 && cap >= 44 + len {
+            w64(h, 2)
+            w64(h + 8, 3)
+            w32(h + 16, r64(c + C_HPORT))
+            w32(h + 20, ADB_PORT)
+            w32(h + 24, len)
+            w16(h + 28, 1)
+            w16(h + 30, op)
+            w32(h + 32, if op == 4 { 3 } else { 0 })
+            w32(h + 36, BUF_ALLOC)
+            w32(h + 40, r64(c + C_FWD) & 0xffffffff)
+            if len > 0 { let _ = Os.memcpy(h + 44, data, len) }
+            done = 44 + len
+        }
+    }
+    q_push(m, q, head, done)
+    raise(m, slot)
+    true
+}
+
+priv fn drop_conn(c: u64) needs { std.Unsafe, Os } {
+    let _ = Os.close(r64(c + C_FD).to_i32())
+    w64(c + C_STATE, 0)
+}
+
+pub fn wake(m: u64) needs { std.Unsafe, Os } { let _ = Os.write(r32(m + M_PIPE + 4).to_i32(), m + M_PIPE, 1) }
+
+fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
+    if qi != 1 { wake(m); return }
+    let d = dev_at(m, slot)
+    let q = d + D_QUEUES + 0x40
+    Os.lock(d + D_LOCK)
+    let any = false
+    loop {
+        let head = q_pop(m, q)
+        if head == 0xffffffff { break }
+        any = true
+        let c: u64 = 0
+        let left: u64 = 0
+        let op: u64 = 0
+        let first = true
+        q_walk(m, q, head) { h, len, _w =>
+            let body = h
+            let n = len
+            if first && len >= 44 {
+                first = false
+                op = r16(h + 30)
+                left = r32(h + 24)
+                let port = r32(h + 20)
+                for i in 0..CONNS {
+                    let x = conn(m, i)
+                    if r64(x + C_STATE) != 0 && r64(x + C_HPORT) == port { c = x }
+                }
+                if c != 0 {
+                    w64(c + C_PEER_ALLOC, r32(h + 36))
+                    w64(c + C_PEER_FWD, r32(h + 40))
+                    if op == 2 { w64(c + C_STATE, 2) }
+                }
+                body = h + 44
+                n = len - 44
+            }
+            if n > left { n = left }
+            if c != 0 && op == 5 && n > 0 {
+                let at: u64 = 0
+                while at < n {
+                    let k = Os.write(r64(c + C_FD).to_i32(), body + at, n - at)
+                    if k <= 0 { break }
+                    at += k.to_u64()
+                }
+                w64(c + C_FWD, r64(c + C_FWD).wrapping_add(n))
+            }
+            left -= n
+        }
+        q_push(m, q, head, 0)
+        if c != 0 && (op == 3 || op == 4) {
+            if op == 4 { let _ = send(m, slot, c, 3, 0, 0) }
+            drop_conn(c)
+        } else if c != 0 && (op == 5 || op == 7) {
+            let _ = send(m, slot, c, 6, 0, 0)
+        }
+    }
+    if any { raise(m, slot) }
+    Os.unlock(d + D_LOCK)
+    wake(m)
+}
+
+/// Accepts host connections and moves host-to-guest bytes. Runs on its own thread.
+pub fn vsock_loop(m: u64, slot: u64, port: u64) needs { std.Unsafe, Hv, Os } {
+    let _ = Os.qos(0x21, 0)
+    let d = dev_at(m, slot)
+    let scratch = Os.mmap(0, 0x40000, 3, 0x1002, -1, 0)
+    let fds = scratch + 0x20000
+    let one = scratch + 0x30000
+    w32(one, 1)
+    let ls = Os.socket(2, 1, 0)
+    let _ = Os.setsockopt(ls, 0xffff, 4, one, 4)
+    let sa = scratch + 0x30100
+    w8(sa, 16)
+    w8(sa + 1, 2)
+    w8(sa + 2, port >> 8)
+    w8(sa + 3, port & 0xff)
+    w32(sa + 4, 0x0100007f)
+    if Os.bind(ls, sa, 16) != 0 { return }
+    let _ = Os.listen(ls, 16)
+    let next_port: u64 = 1024
+    while true {
+        w32(fds, r32(m + M_PIPE))
+        w32(fds + 4, 1)
+        w32(fds + 8, ls.to_u32().to_u64())
+        w32(fds + 12, if r64(d + D_STATUS) & 4 != 0 { 1 } else { 0 })
+        let n: u64 = 2
+        Os.lock(d + D_LOCK)
+        for i in 0..CONNS {
+            let c = conn(m, i)
+            let room = r64(c + C_PEER_ALLOC) > (r64(c + C_TX).wrapping_sub(r64(c + C_PEER_FWD)) & 0xffffffff)
+            if r64(c + C_STATE) == 2 && room {
+                w32(fds + 8 * n, r64(c + C_FD))
+                w32(fds + 8 * n + 4, 1)
+                w64(scratch + 0x31000 + 8 * n, c)
+                n += 1
+            }
+        }
+        Os.unlock(d + D_LOCK)
+        let _ = Os.poll(fds, n.to_u32(), 1000)
+        if r16(fds + 6) != 0 { let _ = Os.read(r32(m + M_PIPE).to_i32(), scratch + 0x32000, 4096) }
+        if r16(fds + 14) != 0 {
+            let fd = Os.accept(ls, 0, 0)
+            if fd >= 0 {
+                let _ = Os.setsockopt(fd, 6, 1, one, 4)
+                let _ = Os.setsockopt(fd, 0xffff, 0x1022, one, 4)
+                Os.lock(d + D_LOCK)
+                let placed = false
+                for i in 0..CONNS {
+                    let c = conn(m, i)
+                    if !placed && r64(c + C_STATE) == 0 {
+                        let _ = Os.memset(c, 0, 0x40)
+                        w64(c + C_FD, fd.to_u32().to_u64())
+                        w64(c + C_HPORT, next_port)
+                        next_port += 1
+                        w64(c + C_STATE, 1)
+                        placed = send(m, slot, c, 1, 0, 0)
+                        if !placed { w64(c + C_STATE, 0) }
+                    }
+                }
+                Os.unlock(d + D_LOCK)
+                if !placed { let _ = Os.close(fd) }
+            }
+        }
+        for k in 2..n {
+            if r16(fds + 8 * k + 6) != 0 {
+                let c = r64(scratch + 0x31000 + 8 * k)
+                Os.lock(d + D_LOCK)
+                let used = r64(c + C_TX).wrapping_sub(r64(c + C_PEER_FWD)) & 0xffffffff
+                let room = r64(c + C_PEER_ALLOC) - used
+                let want: u64 = if room < 4096 { room } else { 4096 }
+                let rxq = d + D_QUEUES
+                let avail = host_of(m, r64(rxq + Q_AVAIL), 4)
+                if r64(c + C_STATE) == 2 && avail != 0 && r16(avail + 2) != r64(rxq + Q_LAST) {
+                    let got = Os.read(r64(c + C_FD).to_i32(), scratch, want)
+                    if got <= 0 {
+                        let _ = send(m, slot, c, 4, 0, 0)
+                        drop_conn(c)
+                    } else {
+                        let _ = send(m, slot, c, 5, scratch, got.to_u64())
+                        w64(c + C_TX, r64(c + C_TX).wrapping_add(got.to_u64()))
+                    }
+                }
+                Os.unlock(d + D_LOCK)
+            }
+        }
+    }
+}

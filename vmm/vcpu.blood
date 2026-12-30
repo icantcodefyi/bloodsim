@@ -1,0 +1,152 @@
+/// The vCPU run loop: MMIO decode, PSCI and trapped system registers.
+namespace vmm
+
+fn get(vcpu: u64, r: u64) -> u64 needs { Hv } {
+    let v: u64 = 0
+    let _ = Hv.get_reg(vcpu, r.to_u32(), mut v)
+    v
+}
+
+fn set(vcpu: u64, r: u64, v: u64) needs { Hv } { let _ = Hv.set_reg(vcpu, r.to_u32(), v) }
+
+priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os } {
+    if a >= VIRTIO && a < VIRTIO + 0x4000 { return virtio_read(m, (a - VIRTIO) / 0x200, a & 0x1ff, size) }
+    if a >= UART && a < UART + 0x1000 {
+        let o = a - UART
+        return if o == 0x18 { 0x90 }
+            else if o >= 0xfe0 { r32(m + M_PRIMECELL + (o - 0xfe0)) }
+            else { r32(m + M_UART + (o & 0xff)) }
+    }
+    if a >= RTC && a < RTC + 0x1000 {
+        let o = a - RTC
+        return if o == 0 { Os.time(0).to_u64() & 0xffffffff }
+            else if o >= 0xfe0 { r32(m + M_PRIMECELL + 0x20 + (o - 0xfe0)) }
+            else { 0 }
+    }
+    0
+}
+
+priv fn mmio_write(m: u64, a: u64, v: u64) needs { std.Unsafe, Hv, Os } {
+    if a >= VIRTIO && a < VIRTIO + 0x4000 { virtio_write(m, (a - VIRTIO) / 0x200, a & 0x1ff, v); return }
+    if a >= UART && a < UART + 0x1000 {
+        let o = a - UART
+        if o == 0 {
+            let b = m + M_UART + 0x100
+            w8(b, v)
+            let _ = Os.write(1, b, 1)
+        } else if o < 0x100 { w32(m + M_UART + o, v) }
+    }
+}
+
+priv fn hypercall(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, Os } {
+    let f = get(vcpu, 0) & 0xffffffff
+    let ret: u64 = 0xffffffffffffffff
+    if f == 0x84000000 { ret = 0x10001 }
+    else if f == 0x80000000 { ret = 0x10001 }
+    else if f == 0x8400000a {
+        let q = get(vcpu, 1) & 0xffffffff
+        if q == 0x84000000 || q == 0xc4000003 || q == 0x84000002 || q == 0x84000008 || q == 0x84000009 || q == 0x80000000 { ret = 0 }
+    }
+    else if f == 0x84000006 { ret = 2 }
+    else if f == 0xc4000004 || f == 0x84000004 {
+        ret = if r64(m + M_CPUS + (get(vcpu, 1) & 0xff) * 0x20) != 0 { 0 } else { 1 }
+    }
+    else if f == 0xc4000003 || f == 0x84000003 {
+        let t = get(vcpu, 1) & 0xff
+        if t >= r64(m + M_NCPU) { ret = 0xfffffffffffffffe }
+        else {
+            let c = m + M_CPUS + t * 0x20
+            if r64(c) != 0 { ret = 0xfffffffffffffffc }
+            else {
+                w64(c + 8, get(vcpu, 2))
+                w64(c + 16, get(vcpu, 3))
+                Os.barrier()
+                w64(c, 1)
+                ret = 0
+            }
+        }
+    }
+    else if f == 0x84000002 { w64(m + M_CPUS + cpu * 0x20, 0) }
+    else if f == 0x84000008 { Os.exit(0) }
+    else if f == 0x84000009 { Os.exit(3) }
+    set(vcpu, 0, ret)
+}
+
+pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
+    let _ = Os.qos(0x21, 0)
+    let c = m + M_CPUS + cpu * 0x20
+    let vcpu: u64 = 0
+    let exit: u64 = 0
+    let rc = Hv.vcpu_create(mut vcpu, mut exit, 0)
+    if rc != 0 { say("vcpu $cpu create failed: $rc"); Os.exit(1) }
+    let _ = Hv.set_sys(vcpu, 0xc005u16, 0x80000000 | cpu)
+    let _ = Hv.set_vtimer_offset(vcpu, r64(m + M_VTOFF))
+    w64(m + M_VCPUS + 8 * cpu, vcpu)
+    Os.lock(m + M_LOCK)
+    w64(m + M_CREATED, r64(m + M_CREATED) + 1)
+    Os.unlock(m + M_LOCK)
+    // Restoring needs every vCPU to exist before the GIC state is set.
+    while r64(m + M_GO) == 0 {
+        let _ = Os.usleep(20)
+        Os.barrier()
+    }
+    if r64(m + M_RESTORED) != 0 {
+        load_cpu(m, cpu, vcpu)
+        if r64(c) != 0 { run_until_off(m, cpu, vcpu, exit) }
+    }
+    while true {
+        // A parked CPU waits for PSCI CPU_ON.
+        while r64(c) == 0 {
+            if r64(m + M_PAUSE) != 0 { park(m, cpu, vcpu) }
+            let _ = Os.usleep(100)
+            Os.barrier()
+        }
+        set(vcpu, 34, 0x3c5)
+        set(vcpu, 31, r64(c + 8))
+        set(vcpu, 0, r64(c + 16))
+        run_until_off(m, cpu, vcpu, exit)
+    }
+}
+
+priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
+    let c = m + M_CPUS + cpu * 0x20
+    loop {
+        if r64(m + M_PAUSE) != 0 { park(m, cpu, vcpu) }
+        let rc = Hv.run(vcpu)
+        if rc != 0 { say("vcpu $cpu run failed: $rc"); Os.exit(1) }
+        w64(c + 24, r64(c + 24) + 1)
+        if r32(exit) == 1 {
+            let esr = r64(exit + 8)
+            let ec = (esr >> 26) & 0x3f
+            if ec == 0x24 {
+                let ipa = r64(exit + 24)
+                let size: u64 = 1u64 << ((esr >> 22) & 3)
+                let rt = (esr >> 16) & 31
+                if esr & 0x1000000 == 0 { say("undecodable mmio at $ipa"); Os.exit(1) }
+                if esr & 0x40 != 0 {
+                    mmio_write(m, ipa, if rt == 31 { 0 } else { get(vcpu, rt) })
+                } else {
+                    let v = mmio_read(m, ipa, size)
+                    if rt != 31 { set(vcpu, rt, v) }
+                }
+                set(vcpu, 31, get(vcpu, 31) + 4)
+            } else if ec == 0x16 {
+                hypercall(m, cpu, vcpu)
+                if r64(c) == 0 { return }
+            } else if ec == 0x17 {
+                hypercall(m, cpu, vcpu)
+                set(vcpu, 31, get(vcpu, 31) + 4)
+            } else if ec == 0x18 {
+                let rt = (esr >> 5) & 31
+                if esr & 1 != 0 && rt != 31 { set(vcpu, rt, 0) }
+                set(vcpu, 31, get(vcpu, 31) + 4)
+            } else if ec == 1 {
+                let _ = Os.usleep(50)
+                set(vcpu, 31, get(vcpu, 31) + 4)
+            } else {
+                say("vcpu $cpu unhandled exit ec=$ec esr=$esr pc=${get(vcpu, 31)} ipa=${r64(exit + 24)}")
+                Os.exit(1)
+            }
+        }
+    }
+}
