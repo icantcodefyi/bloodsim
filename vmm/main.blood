@@ -118,7 +118,7 @@ priv fn cold(m: u64, mem: u64, dir: str, cpus: u64, ram: u64) needs { std.Unsafe
 }
 
 /// Brings a saved state block back; host pointers and handles are rebuilt afterwards.
-priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fails { Bad } {
+priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os } fails { Bad } {
     let (saved, n) = map_file("$dir/snap/state.bin", false, 0)?
     if n != STATE_SIZE { fail Bad { what: "snapshot is from another version" } }
     let _ = Os.memcpy(m, saved, n)
@@ -137,8 +137,9 @@ priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fa
     w64(m + M_RESTORED, 1)
 }
 
-priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator: str) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } fails { Bad, std.sys.IoError, std.Malformed } {
+priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, window: bool, emulator: str) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } fails { Bad, std.sys.IoError, std.Malformed } {
     let t0 = Os.ticks()
+    if window { gfx.Gfx.window_prepare() }
     let m = Os.mmap(0, STATE_SIZE, 3, 0x1002, -1, 0)
     let mem = Os.mmap(0, ram, 3, 0x1002, -1, 0)
     w64(m + M_RAM, mem)
@@ -175,6 +176,9 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     if text.len() >= PAGE { fail Bad { what: "paths are too long" } }
     for i in 0..text.len() { w8(paths + i, text.byte(i).to_u64()) }
     w64(m + M_GPATHS, paths)
+    let home = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+    for i in 0..dir.len() { w8(home + i, dir.byte(i).to_u64()) }
+    w64(m + M_GDIR, home)
     w64(m + M_GREADY, 0)
     spawn(m | T_GRAPHICS)
     if restore { for i in 0..READERS { spawn(m | (T_READER + i)) } }
@@ -195,12 +199,15 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     Os.barrier()
     spawn(m | T_VSOCK)
     say("bloodsim: running after ${(Os.ticks() - t0) / 24} us (adb 127.0.0.1:$port)")
-    control(m, dir)
+    if window {
+        spawn(m | T_CONTROL)
+        gfx.Gfx.window_run(m, 1080, 2400, Callbacks.touch(), Callbacks.key(), Callbacks.ready(), Callbacks.close())
+    } else { control(m, dir) }
 }
 
 priv fn num(w: Vec<str>, i: u64) -> u64 { if i < w.len() { std.num.parse_u64(w[i]) ?? 0 } else { 0 } }
 
-/// Reads line commands from stdin: `save`, `shot FILE`, `cpus`, `stop`, `stats`, `key CODE`, `tap X Y`,
+/// Reads line commands from stdin: `save`, `shot FILE`, `cpus`, `quit` (save and exit), `stop`, `stats`, `key CODE`, `tap X Y`,
 /// `swipe X0 Y0 X1 Y1 MS`. Touch coordinates are 0..=32767.
 priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } {
     let b = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
@@ -228,6 +235,7 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os,
             say("bloodsim: saved in ${(Os.ticks() - t) / 24000} ms")
         }
         "shot" => try { screenshot(if w.len() > 1 { w[1] } else { "frame.rgba" })? } catch { Bad { what } => say("bloodsim: $what") }
+        "quit" => save_and_exit(m)
         "stop" => Os.exit(0)
         "stats" => {
             let exits: u64 = 0
@@ -271,6 +279,7 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os,
 
 const T_VSOCK: u64 = 100
 const T_GRAPHICS: u64 = 101
+const T_CONTROL: u64 = 102
 const T_READER: u64 = 110
 
 priv shareable extern service Threads {
@@ -287,6 +296,7 @@ pub fn bloodsim_thread(arg: u64) -> u64 {
         let job = arg & 0xfff
         if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) }
         else if job == T_GRAPHICS { graphics_main(m) }
+        else if job == T_CONTROL { control(m, c_text(r64(m + M_GDIR))) }
         else if job >= T_READER { read_ahead(m, job - T_READER) }
         else { vcpu_main(m, job) }
     }
@@ -304,15 +314,42 @@ priv fn emulator_dir() -> str needs { std.sys.Env } {
     "$sdk/emulator"
 }
 
+const USAGE: str = "usage: bloodsim VM_DIR [--cold] [--headless] [--port N]\n\nResumes VM_DIR's snapshot if there is one; --cold boots from scratch. Closing the window saves.\nadb connects to 127.0.0.1:N (default 5601)."
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.Unsafe, Hv, HvSnap, Os, Threads, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } {
-        let a = std.os.args()
-        if a.len() < 1 { say("usage: bloodsim VM_DIR [ADB_PORT] [restore]"); return 2 }
-        let port = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 5601 } else { 5601 }
+        let dir = ""
+        let port: u64 = 5601
+        let cold = false
+        let window = true
+        let bad = false
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i].clone()
+            match arg {
+                "--cold" => cold = true
+                "--headless" => window = false
+                "--port" => {
+                    i += 1
+                    port = if i < args.len() { std.num.parse_u64(args[i]) ?? 0 } else { 0 }
+                    if port == 0 || port > 65535 { bad = true }
+                }
+                _ => { if dir != "" || arg.starts_with("-") { bad = true } else { dir = arg.clone() } }
+            }
+            i += 1
+        }
+        if bad || dir == "" {
+            say(USAGE)
+            return 2
+        }
         provide { std.mem.Arena } {
             try { gfx.Gfx.exec_preloaded(std.ffi.CStr.from_str(emulator_dir())?) } catch { _ => {} }
         }
-        try { start(a[0], port, 4, 0x100000000, a.len() > 2 && a[2] == "restore", emulator_dir())? } catch {
+        try {
+            let resume = !cold && std.sys.Fs.exists("$dir/snap/state.bin")?
+            start(dir, port, 4, 0x100000000, resume, window, emulator_dir())?
+        } catch {
             Bad { what } => { say("bloodsim: $what"); return 1 }
             _ => { say("bloodsim: cannot read the VM directory"); return 1 }
         }

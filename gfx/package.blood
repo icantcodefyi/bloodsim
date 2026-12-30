@@ -1,6 +1,5 @@
 Package {
     name: "gfx"
-    entry: "gfx.main"
     ffi: Ffi {
         symbols: [
             "gfx_*"
@@ -18,10 +17,11 @@ Package {
             "os_unfair_lock_unlock"
         ]
         macos: Link {
-            c_sources: ["gfx_shim.cc"]
+            c_sources: ["gfx_shim.cc", "window.mm"]
             include_dirs: ["third_party/gfxstream"]
             c_flags: ["-std=c++20", "-O2"]
             libs: ["c++"]
+            frameworks: ["Cocoa"]
         }
     }
 }

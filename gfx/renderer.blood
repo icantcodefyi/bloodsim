@@ -32,6 +32,8 @@ pub shareable extern service Gfx {
     fn as_block_freed(gpa: u64) = "gfx_as_block_freed"
     fn read_frame(out: u64, cap: u64, mut w: u32, mut h: u32, mut needed: u64) -> i32 = "gfx_read_frame"
     fn has_frame() -> u32 = "gfx_has_frame"
+    fn window_prepare() = "gfx_window_prepare"
+    fn window_run(ctx: u64, width: i32, height: i32, touch: std.ffi.CFn<fn(u64, u32, u32, u32) -> ()>, key: std.ffi.CFn<fn(u64, u32, u32) -> ()>, ready: std.ffi.CFn<fn(u64) -> u32>, close: std.ffi.CFn<fn(u64) -> ()>) = "gfx_window_run"
     fn save_begin() -> i32 = "gfx_save_begin"
     fn save_memory() = "gfx_save_memory"
     fn put(from: u64, size: u64) = "gfx_put"

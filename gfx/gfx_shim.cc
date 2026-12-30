@@ -28,6 +28,10 @@
 
 using namespace gfxstream;
 
+// window.mm
+void gfx_on_ui_thread(void (*f)(void*), void* data, bool wait);
+bool gfx_is_ui_thread();
+
 // Implemented in renderer.blood. All may be called from renderer threads.
 extern "C" {
 void gfx_on_map(uint64_t hub, uint64_t gpa, uint64_t hva, uint64_t size);
@@ -278,6 +282,8 @@ struct Channel {
 
 }  // namespace
 
+Renderer* gfx_renderer() { return g_renderer.get(); }
+
 extern "C" {
 
 const char* gfx_error() { return g_error; }
@@ -381,12 +387,12 @@ int32_t gfx_start(uint64_t hub, const char* emulator_dir, int32_t width, int32_t
     g_as = as_ops();
     g_lib->setAddressSpaceDeviceControlOps(as_ops());
 
-    g_lib->setWindowOps({[]() { return true; }, [](void (*f)(void*), void* d, bool) { f(d); },
+    g_lib->setWindowOps({gfx_is_ui_thread, gfx_on_ui_thread,
                          [](uint32_t, uint32_t) { return false; }, []() { return false; },
                          [](int*, int*, int*, int*) { return false; }});
     g_lib->setDisplayOps(display_ops());
 
-    g_renderer = g_lib->initRenderer(width, height, *(const host::FeatureSet*)set, false);
+    g_renderer = g_lib->initRenderer(width, height, *(const host::FeatureSet*)set, true);
     if (!g_renderer) return fail(-6, "initRenderer", "returned null; see the renderer log");
 
     fill_agents();
@@ -616,6 +622,8 @@ int32_t gfx_save_end(const char* path) {
         index.push_back({id, at, data.size()});
         at += data.size();
     }
+    // A restored guest still reads textures from the old file, so replace it, never truncate it.
+    unlink(path);
     FILE* f = fopen(path, "wb");
     bool ok = f && fwrite(&h, sizeof h, 1, f) == 1 &&
               fwrite(index.data(), sizeof(TextureEntry), index.size(), f) == index.size() &&

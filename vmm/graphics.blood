@@ -14,6 +14,8 @@ pub const M_GAREA: u64 = 0x750
 pub const M_GREADY: u64 = 0x758
 /// NUL-terminated paths for start-up threads: emulator directory, renderer snapshot, RAM snapshot.
 pub const M_GPATHS: u64 = 0x760
+/// The VM directory, NUL-terminated.
+pub const M_GDIR: u64 = 0x768
 
 /// Holds a CPU that touches a graphics device until the renderer is up. The rest of the guest runs
 /// meanwhile, so starting the renderer does not delay boot or restore.
@@ -56,7 +58,28 @@ pub shareable extern service Callbacks {
     fn map() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
     @c_symbol("bloodsim_unmap")
     fn unmap() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("bloodsim_touch")
+    fn touch() -> std.ffi.CFn<fn(u64, u32, u32, u32) -> ()>
+    @c_symbol("bloodsim_key")
+    fn key() -> std.ffi.CFn<fn(u64, u32, u32) -> ()>
+    @c_symbol("bloodsim_ready")
+    fn ready() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bloodsim_close")
+    fn close() -> std.ffi.CFn<fn(u64) -> ()>
 }
+
+@c_fn("bloodsim_touch")
+pub fn bloodsim_touch(m: u64, x: u32, y: u32, down: u32) {
+    provide { std.Unsafe, Hv, Os } { touch(m, 0, x.to_u64(), y.to_u64(), down != 0) }
+}
+
+@c_fn("bloodsim_key")
+pub fn bloodsim_key(m: u64, code: u32, down: u32) {
+    provide { std.Unsafe, Hv, Os } { key(m, code.to_u64(), down != 0) }
+}
+
+@c_fn("bloodsim_ready")
+pub fn bloodsim_ready(m: u64) -> u32 { provide { std.Unsafe } { r64(m + M_GREADY).to_u32() } }
 
 @c_fn("bloodsim_host_ptr")
 pub fn bloodsim_host_ptr(m: u64, gpa: u64, len: u64) -> u64 {
@@ -83,6 +106,16 @@ pub fn bloodsim_unmap(_m: u64, gpa: u64, size: u64) {
         let rc = Hv.vm_unmap(gpa, size)
         if rc != 0 { say("bloodsim: cannot unmap $gpa, size $size: $rc") }
     }
+}
+
+/// Closing the window saves a snapshot, so the next launch resumes here.
+@c_fn("bloodsim_close")
+pub fn bloodsim_close(m: u64) { provide { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } { save_and_exit(m) } }
+
+pub fn save_and_exit(m: u64) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } {
+    await_graphics(m)
+    try { save(m, c_text(r64(m + M_GDIR)))? } catch { Bad { what } => { say("bloodsim: $what"); Os.exit(1) } }
+    Os.exit(0)
 }
 
 /// Creates the devices and starts the renderer from the SDK's `emulator` directory.

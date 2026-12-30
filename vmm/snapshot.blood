@@ -101,9 +101,10 @@ pub fn park(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
     }
 }
 
-fn open_out(path: str) -> i32 needs { Os } fails { Bad } {
+fn open_out(path: str) -> i32 needs { Os, HvSnap } fails { Bad } {
     provide { std.mem.Arena } {
         let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { what: "bad path" } }
+        let _ = HvSnap.unlink(p)
         let fd = Os.open(p, 0x601, 0o600)
         if fd < 0 { fail Bad { what: "cannot create $path" } }
         fd
@@ -135,6 +136,9 @@ pub const WRITABLE: [str; 3] = ["cache", "userdata", "metadata"]
 pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } fails { Bad } {
     pause(m)
     defer resume(m)
+    provide { std.mem.Arena } {
+        let _ = HvSnap.unlink(std.ffi.CStr.from_str("$dir/snap/state.bin") catch { _ => fail Bad { what: "bad path" } })
+    }
     // First: finishing the renderer's queued work can still write to guest RAM.
     save_graphics(m, "$dir/snap/gfx.bin")?
     for s in 0..32u64 { Os.lock(dev_at(m, s) + D_LOCK) }
@@ -148,9 +152,6 @@ pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } fail
     let fd = open_out("$dir/snap/gic.bin")?
     put_all(fd, blob, n)?
     let _ = Os.close(fd)
-    let fd2 = open_out("$dir/snap/state.bin")?
-    put_all(fd2, m, STATE_SIZE)?
-    let _ = Os.close(fd2)
     for name in WRITABLE { clone_file("$dir/live/$name.img", "$dir/snap/$name.img")? }
 
     let ram = r64(m + M_RAM)
@@ -169,6 +170,10 @@ pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } fail
     }
     let _ = Os.close(out)
     clone_file("$dir/snap/ram.new", "$dir/snap/ram.bin")?
+    // Last: a snapshot without its state block does not exist, so a failed save cannot be restored.
+    let fd2 = open_out("$dir/snap/state.bin")?
+    put_all(fd2, m, STATE_SIZE)?
+    let _ = Os.close(fd2)
 }
 
 /// True when a page is all zero: its first word is zero and it equals itself shifted by a word.

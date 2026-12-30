@@ -28,7 +28,7 @@ class Machine:
     def __init__(self, restore):
         self.log = open(f'out/bench-{NAME}.log', 'ab')
         if BLOOD:
-            args = ['out/bloodsim', 'vm', '5601'] + (['restore'] if restore else [])
+            args = ['out/bloodsim', 'vm', '--headless'] + ([] if restore else ['--cold'])
         else:
             args = ['sh', '.avd/start-stock.sh'] + ([] if restore else ['-no-snapshot-load'])
             args += ['-no-snapshot-save']
