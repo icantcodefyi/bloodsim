@@ -1,0 +1,60 @@
+namespace vmm
+
+priv fn text_of(p: u64, n: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_byte(r8(p + i).to_u8()) }
+    b.to_str() ?? "?"
+}
+
+test "boot properties arrive framed, even when the request is split" {
+    provide { std.Unsafe, Os } {
+        let s = Os.mmap(0, 0x8000, 3, 0x1002, -1, 0)
+        let io = s + 0x4000
+        service_open(s, service_kind("pipe:qemud:boot-properties"))
+        copy_in(io, "0004list")
+        service_write(s, io, 3)
+        assert service_ready(s) == 0
+        service_write(s, io + 3, 5)
+        let n = service_read(s, io, 4096)
+        assert text_of(io, n).starts_with("0017qemu.sf.lcd_density=420")
+        assert service_ready(s) == 0
+    }
+}
+
+test "misc channel acknowledges each message" {
+    provide { std.Unsafe, Os } {
+        let s = Os.mmap(0, 0x8000, 3, 0x1002, -1, 0)
+        let io = s + 0x4000
+        service_open(s, service_kind("pipe:QemuMiscPipe"))
+        copy_in(io, "heartbeat")
+        service_write(s, io, 9)
+        assert service_read(s, io, 64) == 3
+        assert text_of(io, 2) == "OK"
+    }
+}
+
+test "unknown pipes are refused" { assert service_kind("pipe:nope") == 0 }
+
+test "guest addresses outside RAM never map" {
+    provide { std.Unsafe, Os } {
+        let m = Os.mmap(0, STATE_SIZE, 3, 0x1002, -1, 0)
+        w64(m + M_RAM, 0x1000)
+        w64(m + M_RAM_SIZE, 0x100000)
+        assert host_of(m, RAM, 16) == 0x1000
+        assert host_of(m, RAM - 1, 1) == 0
+        assert host_of(m, RAM + 0xfffff, 2) == 0
+        assert host_of(m, 0xffffffffffffffff, 2) == 0
+        assert host_of(m, RAM, 0xffffffffffffffff) == 0
+    }
+}
+
+test "device tree header describes its blocks" {
+    let f = Fdt.new()
+    f.begin("")
+    f.text("a", "b")
+    f.end()
+    let d = f.finish()
+    let v = d.view_of()
+    assert v[0] == 0xd0u8 && v[1] == 0x0du8
+    assert (v[6].to_u64() << 8) + v[7].to_u64() == d.len()
+}

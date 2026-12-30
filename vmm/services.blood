@@ -1,0 +1,113 @@
+/// Host ends of the text pipes that Android's emulator HALs open.
+///
+/// A service pipe owns a 16 KiB record in the state block: counters, a buffer for the frame being
+/// received and a queue of bytes for the guest. Frames are four hex digits of length, then data.
+namespace vmm
+
+pub const S_KIND: u64 = 0
+const S_IN: u64 = 8
+const S_HEAD: u64 = 16
+const S_TAIL: u64 = 24
+const S_INBUF: u64 = 0x40
+const S_OUTBUF: u64 = 0x1000
+const S_INCAP: u64 = 0xfc0
+const S_OUTCAP: u64 = 0x3000
+
+pub const K_PROPS: u64 = 1
+pub const K_SENSORS: u64 = 2
+pub const K_MISC: u64 = 3
+/// Accepts and ignores whatever the guest sends.
+pub const K_SINK: u64 = 4
+
+/// The service behind a pipe name, or zero when there is none.
+pub fn service_kind(name: str) -> u64 {
+    match name {
+        "pipe:qemud:boot-properties" => K_PROPS
+        "pipe:qemud:sensors" => K_SENSORS
+        "pipe:QemuMiscPipe" => K_MISC
+        "pipe:qemud:gps" | "pipe:qemud:fingerprintlisten" | "pipe:qemud:logcat" => K_SINK
+        _ => 0
+    }
+}
+
+pub fn service_open(s: u64, kind: u64) needs { std.Unsafe } {
+    w64(s + S_KIND, kind)
+    w64(s + S_IN, 0)
+    w64(s + S_HEAD, 0)
+    w64(s + S_TAIL, 0)
+}
+
+/// Bytes waiting for the guest.
+pub fn service_ready(s: u64) -> u64 needs { std.Unsafe } { r64(s + S_TAIL) - r64(s + S_HEAD) }
+
+priv fn put(s: u64, b: u64) needs { std.Unsafe } {
+    if service_ready(s) < S_OUTCAP {
+        let t = r64(s + S_TAIL)
+        w8(s + S_OUTBUF + t % S_OUTCAP, b)
+        w64(s + S_TAIL, t + 1)
+    }
+}
+
+priv fn hex(n: u64) -> u64 { if n < 10 { 48 + n } else { 87 + n } }
+
+priv fn frame(s: u64, text: str) needs { std.Unsafe } {
+    let n = text.len()
+    for i in 0..4u64 { put(s, hex((n >> (12 - 4 * i)) & 15)) }
+    for i in 0..n { put(s, text.byte(i).to_u64()) }
+}
+
+/// Moves up to `n` bytes to `to` and returns how many there were.
+pub fn service_read(s: u64, to: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let k: u64 = 0
+    while k < n && service_ready(s) > 0 {
+        let h = r64(s + S_HEAD)
+        w8(to + k, r8(s + S_OUTBUF + h % S_OUTCAP))
+        w64(s + S_HEAD, h + 1)
+        k += 1
+    }
+    k
+}
+
+pub fn service_write(s: u64, from: u64, n: u64) needs { std.Unsafe } {
+    let kind = r64(s + S_KIND)
+    if kind == K_SINK { return }
+    for i in 0..n {
+        let at = r64(s + S_IN)
+        if at < S_INCAP { w8(s + S_INBUF + at, r8(from + i)) }
+        w64(s + S_IN, at + 1)
+        if kind != K_MISC { deframe(s) }
+    }
+    // The misc channel sends a bare NUL-terminated word per write.
+    if kind == K_MISC {
+        w64(s + S_IN, 0)
+        put(s, 'O')
+        put(s, 'K')
+        put(s, 0)
+    }
+}
+
+priv fn deframe(s: u64) needs { std.Unsafe } {
+    let have = r64(s + S_IN)
+    if have < 4 { return }
+    let want: u64 = 0
+    for i in 0..4u64 {
+        let c = r8(s + S_INBUF + i)
+        want = want * 16 + (if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 48 && c <= 57 { c - 48 } else { 0 })
+    }
+    if have < 4 + want { return }
+    w64(s + S_IN, 0)
+    let text: str = ""
+    let raw = std.bytes.Bytes.new()
+    let n = if want > S_INCAP - 4 { S_INCAP - 4 } else { want }
+    for i in 0..n { raw.push_byte(r8(s + S_INBUF + 4 + i).to_u8()) }
+    text = raw.to_str() ?? ""
+    let kind = r64(s + S_KIND)
+    if kind == K_PROPS && text.starts_with("list") {
+        frame(s, "qemu.sf.lcd_density=420")
+        frame(s, "qemu.hw.mainkeys=1")
+        frame(s, "dalvik.vm.heapsize=576m")
+        frame(s, "\u{0}")
+    } else if kind == K_SENSORS && text.starts_with("list-sensors") {
+        frame(s, "0")
+    }
+}
