@@ -4,7 +4,7 @@ namespace vmm
 /// Connection records: 64 of 0x40 bytes at m + M_CONNS.
 const C_FD: u64 = 0
 const C_HPORT: u64 = 8
-/// 0 free, 1 connecting, 2 open
+/// 0 free, 1 connecting, 2 open, 3 left over from a snapshot and not yet reset in the guest
 const C_STATE: u64 = 16
 const C_PEER_ALLOC: u64 = 24
 const C_PEER_FWD: u64 = 32
@@ -128,7 +128,15 @@ pub fn vsock_loop(m: u64, slot: u64, port: u64) needs { std.Unsafe, Hv, Os } {
     w32(sa + 4, 0x0100007f)
     if Os.bind(ls, sa, 16) != 0 { return }
     let _ = Os.listen(ls, 16)
-    let next_port: u64 = 1024
+    Os.lock(d + D_LOCK)
+    for i in 0..CONNS {
+        let c = conn(m, i)
+        if r64(c + C_STATE) == 3 {
+            let _ = send(m, slot, c, 3, 0, 0)
+            w64(c + C_STATE, 0)
+        }
+    }
+    Os.unlock(d + D_LOCK)
     while true {
         w32(fds, r32(m + M_PIPE))
         w32(fds + 4, 1)
@@ -161,8 +169,9 @@ pub fn vsock_loop(m: u64, slot: u64, port: u64) needs { std.Unsafe, Hv, Os } {
                     if !placed && r64(c + C_STATE) == 0 {
                         let _ = Os.memset(c, 0, 0x40)
                         w64(c + C_FD, fd.to_u32().to_u64())
-                        w64(c + C_HPORT, next_port)
-                        next_port += 1
+                        // Kept in the state block, so a restored guest never sees a port reused.
+                        w64(m + M_NEXT_PORT, r64(m + M_NEXT_PORT) + 1)
+                        w64(c + C_HPORT, 1024 + r64(m + M_NEXT_PORT))
                         w64(c + C_STATE, 1)
                         placed = send(m, slot, c, 1, 0, 0)
                         if !placed { w64(c + C_STATE, 0) }

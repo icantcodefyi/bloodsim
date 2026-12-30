@@ -26,6 +26,7 @@ pub const M_PAUSE: u64 = 96
 pub const M_PAUSED: u64 = 104
 /// Guest counter value at the snapshot.
 pub const M_CNT: u64 = 112
+pub const M_NEXT_PORT: u64 = 120
 pub const M_VCPUS: u64 = 0x80
 pub const M_CPUS: u64 = 0x100
 pub const M_UART: u64 = 0x400
@@ -121,7 +122,10 @@ priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fa
     let _ = Os.memcpy(m, saved, n)
     let _ = map_file("$dir/snap/ram.bin", false, mem)?
     for s in 0..32u64 { w64(dev_at(m, s) + D_LOCK, 0) }
-    for i in 0..64u64 { w64(m + M_CONNS + i * 0x40 + 16, 0) }
+    for i in 0..64u64 {
+        let state = m + M_CONNS + i * 0x40 + 16
+        if r64(state) != 0 { w64(state, 3) }
+    }
     for i in 0..0x40u64 / 8 { w64(m + M_VCPUS + 8 * i, 0) }
     w64(m + M_LOCK, 0)
     w64(m + M_CREATED, 0)
