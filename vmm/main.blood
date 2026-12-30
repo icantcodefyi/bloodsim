@@ -137,7 +137,7 @@ priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fa
     w64(m + M_RESTORED, 1)
 }
 
-priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator: str) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads, Callbacks, gfx.Os, gfx.Gfx } fails { Bad, std.sys.IoError, std.Malformed } {
+priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator: str) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } fails { Bad, std.sys.IoError, std.Malformed } {
     let t0 = Os.ticks()
     let m = Os.mmap(0, STATE_SIZE, 3, 0x1002, -1, 0)
     let mem = Os.mmap(0, ram, 3, 0x1002, -1, 0)
@@ -171,6 +171,7 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     check(Hv.gic_create(cfg), "gic")?
     check(Hv.vm_map(mem, RAM, ram, 7), "hv_vm_map")?
     start_graphics(m, emulator)?
+    if restore { load_graphics(m, "$dir/snap/gfx.bin")? }
     // The guest counter continues from where the snapshot stopped.
     w64(m + M_VTOFF, Os.ticks() - r64(m + M_CNT))
     let n = r64(m + M_NCPU)
@@ -182,6 +183,8 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     if restore {
         let (blob, size) = map_file("$dir/snap/gic.bin", false, 0)?
         check(HvSnap.gic_restore(blob, size), "hv_gic_set_state")?
+        gfx.pipe_refresh(r64(m + M_GPIPE))
+        gfx.sync_refresh(r64(m + M_GSYNC))
     }
     Os.barrier()
     w64(m + M_GO, 1)
@@ -281,7 +284,7 @@ priv fn emulator_dir() -> str needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, Hv, HvSnap, Os, Threads, Callbacks, gfx.Os, gfx.Gfx } {
+    provide { std.sys.Host, std.Unsafe, Hv, HvSnap, Os, Threads, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } {
         let a = std.os.args()
         if a.len() < 1 { say("usage: bloodsim VM_DIR [ADB_PORT] [restore]"); return 2 }
         let port = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 5601 } else { 5601 }

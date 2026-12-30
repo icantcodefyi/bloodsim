@@ -23,6 +23,7 @@ const P_NEXT_PUID: u64 = 72
 /// One past the highest id ever opened.
 const P_USED: u64 = 80
 const P_SLOTS: u64 = 0x4000
+const P_OLD_RAM: u64 = 88
 
 /// The guest driver always takes the lowest free id, so ids stay small.
 const MAX_PIPES: u64 = 4096
@@ -401,4 +402,46 @@ priv fn name_of(s: u64) -> str needs { std.Unsafe } {
     let b = std.bytes.Bytes.new()
     for i in 0..r64(s + S_NAME_LEN) - 1 { b.push_byte(r8(s + S_NAME + i).to_u8()) }
     b.to_str() ?? ""
+}
+
+/// Appends every pipe to the open snapshot. `ram` is the host address of guest RAM, because slots
+/// hold host pointers to their command pages.
+pub fn pipe_save(d: u64, ram: u64) needs { std.Unsafe, Gfx } {
+    w64(d + P_OLD_RAM, ram)
+    Gfx.put(d + P_SIG_GPA, 24)
+    Gfx.put(d + P_NEXT_PUID, 24)
+    for i in 0..r64(d + P_USED) {
+        let s = slot_at(d, i)
+        Gfx.put(s + S_KIND, S_IOV - S_KIND)
+        let kind = r64(s + S_KIND)
+        if kind == K_OPENGLES { Gfx.channel_save(r64(s + S_DATA)) }
+        if kind == K_SERVICE { Gfx.put(s + S_SERVICE, 0x4000) }
+    }
+}
+
+pub fn pipe_load(d: u64, ram: u64) needs { std.Unsafe, Os, Gfx } {
+    Gfx.get(d + P_SIG_GPA, 24)
+    Gfx.get(d + P_NEXT_PUID, 24)
+    for i in 0..r64(d + P_USED) {
+        let s = slot_at(d, i)
+        Gfx.get(s + S_KIND, S_IOV - S_KIND)
+        let kind = r64(s + S_KIND)
+        w64(s + S_DEV, d)
+        w64(s + S_CMD, r64(s + S_CMD) - r64(d + P_OLD_RAM) + ram)
+        w64(s + S_QUEUED, 0)
+        if kind == K_OPENGLES { w64(s + S_DATA, Gfx.channel_load(s)) }
+        if kind == K_SERVICE { Gfx.get(s + S_SERVICE, 0x4000) }
+    }
+}
+
+/// Requeues undelivered wakes and drives the interrupt line, after the VMM restores its interrupt
+/// controller.
+pub fn pipe_refresh(d: u64) needs { std.Unsafe, Os, Vmm } {
+    for i in 0..r64(d + P_USED) {
+        let s = slot_at(d, i)
+        if r64(s + S_KIND) != K_FREE && r64(s + S_WAKE) != 0 { pipe_wake(s, 0) }
+    }
+    Os.lock(d + P_LOCK)
+    pipe_irq(d, if r64(d + P_HEAD) != 0 { 1 } else { 0 })
+    Os.unlock(d + P_LOCK)
 }

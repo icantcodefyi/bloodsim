@@ -12,6 +12,7 @@ const Y_RING: u64 = 56
 const Y_CAP: u64 = 64
 const Y_HEAD: u64 = 72
 const Y_TAIL: u64 = 80
+const Y_SAVED: u64 = 88
 
 const RING_START: u64 = 4096
 const REC: u64 = 24
@@ -113,4 +114,31 @@ priv fn guest_command(d: u64) needs { std.Unsafe, Vmm, Gfx } {
 
 priv fn sync_irq(d: u64, level: u32) needs { std.Unsafe, Vmm } {
     Vmm.set_irq(r64(d + Y_SET_IRQ), r64(d + Y_CTX), level)
+}
+
+/// Appends the device to the open snapshot. The guest must be stopped.
+pub fn sync_save(d: u64) needs { std.Unsafe, Gfx } {
+    Gfx.put(d + Y_BATCH, 16)
+    let head = r64(d + Y_HEAD)
+    let n = r64(d + Y_TAIL) - head
+    w64(d + Y_SAVED, n)
+    Gfx.put(d + Y_SAVED, 8)
+    for i in 0..n { Gfx.put(r64(d + Y_RING) + ((head + i) % r64(d + Y_CAP)) * REC, REC) }
+}
+
+pub fn sync_load(d: u64) needs { std.Unsafe, Os, Gfx } {
+    Gfx.get(d + Y_BATCH, 16)
+    Gfx.get(d + Y_SAVED, 8)
+    let n = r64(d + Y_SAVED)
+    while r64(d + Y_CAP) < n { grow(d, r64(d + Y_CAP)) }
+    Gfx.get(r64(d + Y_RING), n * REC)
+    w64(d + Y_HEAD, 0)
+    w64(d + Y_TAIL, n)
+}
+
+/// Drives the interrupt line to match the device, after the VMM restores its interrupt controller.
+pub fn sync_refresh(d: u64) needs { std.Unsafe, Os, Vmm } {
+    Os.lock(d + Y_LOCK)
+    sync_irq(d, if r64(d + Y_HEAD) != r64(d + Y_TAIL) { 1 } else { 0 })
+    Os.unlock(d + Y_LOCK)
 }

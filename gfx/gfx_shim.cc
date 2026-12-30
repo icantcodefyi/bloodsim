@@ -11,11 +11,16 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/param.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "render-utils/RenderLib.h"
 
@@ -191,6 +196,78 @@ gfxstream_multi_display_ops display_ops() {
     return d;
 }
 
+// ---- snapshot file ----
+//
+// Header, texture index, main stream, textures. The renderer's state and the Blood devices share
+// the main stream in the order they were written. Textures are read straight from the mapping.
+
+struct Header { uint64_t magic, main_size, textures; };
+struct TextureEntry { uint64_t id, offset, size; };
+constexpr uint64_t kMagic = 0x31474647444f4c42;  // "BLODGFG1"
+
+class SaveStream : public StreamWithErrorLogger {
+  public:
+    std::vector<char> data;
+    ssize_t read(void*, size_t) override { return -EIO; }
+    ssize_t write(const void* p, size_t n) override {
+        data.insert(data.end(), (const char*)p, (const char*)p + n);
+        return (ssize_t)n;
+    }
+};
+
+class LoadStream : public StreamWithErrorLogger {
+  public:
+    LoadStream(const char* p, size_t n) : at(p), end(p + n) {}
+    ssize_t read(void* out, size_t n) override {
+        n = MIN(n, (size_t)(end - at));
+        memcpy(out, at, n);
+        at += n;
+        return (ssize_t)n;
+    }
+    ssize_t write(const void*, size_t) override { return -EIO; }
+
+  private:
+    const char* at;
+    const char* end;
+};
+
+struct TextureSaver : ITextureSaver {
+    std::mutex lock;
+    std::vector<std::pair<uint32_t, std::vector<char>>> textures;
+    void saveTexture(uint32_t id, const saver_t& save) override {
+        SaveStream s;
+        SmallFixedVector<unsigned char, 128> scratch;
+        save(&s, &scratch);
+        std::lock_guard<std::mutex> hold(lock);
+        textures.emplace_back(id, std::move(s.data));
+    }
+};
+
+struct TextureLoader : ITextureLoader {
+    const char* file = nullptr;
+    std::map<uint32_t, TextureEntry> index;
+    bool start() override { return true; }
+    void loadTexture(uint32_t id, const loader_t& load) override {
+        auto it = index.find(id);
+        LoadStream s(it == index.end() ? file : file + it->second.offset,
+                     it == index.end() ? 0 : it->second.size);
+        load(&s);
+    }
+};
+
+std::unique_ptr<SaveStream> g_save;
+std::shared_ptr<TextureSaver> g_texture_saver;
+std::unique_ptr<LoadStream> g_load;
+std::shared_ptr<TextureLoader> g_texture_loader;
+// While set, this file owns the pause: the address-space save must not pause everything again.
+bool g_snapshotting = false;
+
+// These take the emulator's own Stream class. Its first four virtual slots (two destructors,
+// read, write) match gfxstream's, and they are the only ones used.
+void as_state(const char* symbol, Stream* s) {
+    if (auto f = sym<int (*)(void*)>(RTLD_DEFAULT, symbol)) f(s);
+}
+
 struct Channel {
     RenderChannelPtr ch;
     RenderChannel::Buffer in;
@@ -298,9 +375,9 @@ int32_t gfx_start(uint64_t hub, const char* emulator_dir, int32_t width, int32_t
     };
     c.destroy = [](void* p) { g_renderer->addressSpaceGraphicsConsumerDestroy(p); };
     c.preSave = [](void* p) { g_renderer->addressSpaceGraphicsConsumerPreSave(p); };
-    c.globalPreSave = [] { g_renderer->pauseAllPreSave(); };
+    c.globalPreSave = [] { if (!g_snapshotting) g_renderer->pauseAllPreSave(); };
     c.save = [](void* p, Stream* s) { g_renderer->addressSpaceGraphicsConsumerSave(p, s); };
-    c.globalPostSave = [] { g_renderer->resumeAll(); };
+    c.globalPostSave = [] { if (!g_snapshotting) g_renderer->resumeAll(); };
     c.postSave = [](void* p) { g_renderer->addressSpaceGraphicsConsumerPostSave(p); };
     c.postLoad = [](void* p) {
         g_renderer->addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(p);
@@ -320,11 +397,10 @@ void gfx_stop() {
 
 // ---- "opengles" pipe channels ----
 
-// `pipe` is handed back to the wake callback.
-void* gfx_channel_open(uint64_t pipe) {
+static Channel* open_channel(uint64_t pipe, Stream* from) {
     if (!g_renderer) return nullptr;
     auto* c = new Channel;
-    c->ch = g_renderer->createRenderChannel(nullptr, ~0u);
+    c->ch = g_renderer->createRenderChannel(from, ~0u);
     if (!c->ch) {
         delete c;
         return nullptr;
@@ -337,6 +413,9 @@ void* gfx_channel_open(uint64_t pipe) {
     });
     return c;
 }
+
+// `pipe` is handed back to the wake callback.
+Channel* gfx_channel_open(uint64_t pipe) { return open_channel(pipe, nullptr); }
 
 // No wake callback for the pipe runs after this returns.
 void gfx_channel_close(Channel* c) {
@@ -468,6 +547,120 @@ uint32_t gfx_hardware_strings(char* out, uint64_t cap) {
     const size_t n = MIN(all.size(), cap);
     memcpy(out, all.data(), n);
     return (uint32_t)n;
+}
+
+// ---- snapshots ----
+//
+// Save: begin, any number of put and channel_save calls, end. Load: begin, the same calls in the
+// same order, end. The guest's CPUs must be stopped throughout.
+
+int32_t gfx_save_begin() {
+    if (!g_renderer) return -1;
+    g_snapshotting = true;
+    g_save = std::make_unique<SaveStream>();
+    g_texture_saver = std::make_shared<TextureSaver>();
+    g_renderer->pauseAllPreSave();
+    if (!g_renderer->save(g_save.get(), g_texture_saver)) return fail(-2, "save", "renderer refused");
+    std::lock_guard<std::mutex> hold(g_display.lock);
+    const uint32_t d[] = {g_display.width, g_display.height, g_display.dpi, g_display.color_buffer,
+                          g_display.power};
+    g_save->write(d, sizeof d);
+    g_save->write(g_display.color, sizeof g_display.color);
+    return 0;
+}
+
+void gfx_save_memory() {
+    as_state("_ZN7android9emulation40goldfish_address_space_memory_state_saveEPNS_4base6StreamE",
+             g_save.get());
+}
+
+void gfx_put(uint64_t from, uint64_t size) { g_save->write((const void*)from, size); }
+
+void gfx_channel_save(Channel* c) {
+    g_save->putBe64(c->left);
+    g_save->write(c->in.end() - c->left, c->left);
+    c->ch->onSave(g_save.get());
+}
+
+// Writes the file and lets the renderer run again.
+int32_t gfx_save_end(const char* path) {
+    g_renderer->resumeAll();
+    g_snapshotting = false;
+    const auto& tex = g_texture_saver->textures;
+    const Header h = {kMagic, g_save->data.size(), tex.size()};
+    std::vector<TextureEntry> index;
+    uint64_t at = sizeof h + tex.size() * sizeof(TextureEntry) + h.main_size;
+    for (const auto& [id, data] : tex) {
+        index.push_back({id, at, data.size()});
+        at += data.size();
+    }
+    FILE* f = fopen(path, "wb");
+    bool ok = f && fwrite(&h, sizeof h, 1, f) == 1 &&
+              fwrite(index.data(), sizeof(TextureEntry), index.size(), f) == index.size() &&
+              fwrite(g_save->data.data(), 1, h.main_size, f) == h.main_size;
+    for (const auto& [id, data] : tex)
+        ok = ok && fwrite(data.data(), 1, data.size(), f) == data.size();
+    if (f && fclose(f)) ok = false;
+    g_save.reset();
+    g_texture_saver.reset();
+    return ok ? 0 : fail(-3, "snapshot", strerror(errno));
+}
+
+int32_t gfx_load_begin(const char* path) {
+    if (!g_renderer) return -1;
+    const int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) return fail(-2, path, strerror(errno));
+    // Never unmapped: textures are loaded lazily.
+    const char* p = (const char*)mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    const Header* h = (const Header*)p;
+    if (p == MAP_FAILED || (size_t)st.st_size < sizeof *h || h->magic != kMagic)
+        return fail(-3, path, "not a graphics snapshot");
+    g_texture_loader = std::make_shared<TextureLoader>();
+    g_texture_loader->file = p;
+    const TextureEntry* e = (const TextureEntry*)(h + 1);
+    for (uint64_t i = 0; i < h->textures; i++) g_texture_loader->index[(uint32_t)e[i].id] = e[i];
+    g_load = std::make_unique<LoadStream>((const char*)(e + h->textures), h->main_size);
+    if (!g_renderer->load(g_load.get(), g_texture_loader)) return fail(-4, "load", "renderer refused");
+    {
+        std::lock_guard<std::mutex> hold(g_display.lock);
+        uint32_t d[5];
+        g_load->read(d, sizeof d);
+        g_display.width = d[0], g_display.height = d[1], g_display.dpi = d[2];
+        g_display.color_buffer = d[3], g_display.power = d[4];
+        g_load->read(g_display.color, sizeof g_display.color);
+    }
+    g_snapshotting = true;
+    return 0;
+}
+
+// Restores address-space contexts, which map host memory back into the guest. The device's own
+// range table must be in place first.
+void gfx_load_memory() {
+    as_state("_ZN7android9emulation40goldfish_address_space_memory_state_loadEPNS_4base6StreamE",
+             g_load.get());
+}
+
+void gfx_get(uint64_t to, uint64_t size) { g_load->read((void*)to, size); }
+
+Channel* gfx_channel_load(uint64_t pipe) {
+    const size_t left = g_load->getBe64();
+    RenderChannel::Buffer in;
+    in.resize_noinit(left);
+    g_load->read(in.data(), left);
+    Channel* c = open_channel(pipe, g_load.get());
+    if (c) c->in = std::move(in), c->left = left;
+    return c;
+}
+
+int32_t gfx_load_end() {
+    g_renderer->resumeAll();
+    g_snapshotting = false;
+    const bool bad = g_load->hasErrors();
+    if (bad) fail(-5, "snapshot", g_load->getErrors()->c_str());
+    g_load.reset();
+    return bad ? -5 : 0;
 }
 
 }  // extern "C"

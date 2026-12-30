@@ -196,3 +196,16 @@ priv fn merge_next(d: u64, i: u64) needs { std.Unsafe, Os } {
     w64(a + 8, r64(a + 8) + r64(b + 8))
     if i + 2 == r64(d + A_COUNT) { w64(d + A_COUNT, i + 1) } else { shift(d, i + 2, i + 1) }
 }
+
+/// Appends the range table and registers to the open snapshot.
+pub fn as_save(d: u64) needs { std.Unsafe, Gfx } {
+    Gfx.put(d + A_SIZE, 24)
+    Gfx.put(d + A_REGS, R_END)
+    Gfx.put(d + A_BLOCKS, r64(d + A_COUNT) * BLOCK)
+}
+
+pub fn as_load(d: u64) needs { std.Unsafe, Gfx } {
+    Gfx.get(d + A_SIZE, 24)
+    Gfx.get(d + A_REGS, R_END)
+    Gfx.get(d + A_BLOCKS, r64(d + A_COUNT) * BLOCK)
+}

@@ -66,6 +66,31 @@ pub fn start_graphics(m: u64, emulator: str) needs { std.Unsafe, Os, gfx.Os, gfx
     }
 }
 
+/// Writes renderer and device state to `path`. The guest must be paused.
+pub fn save_graphics(m: u64, path: str) needs { std.Unsafe, gfx.Gfx } fails { Bad } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { what: "bad path" } }
+        if gfx.Gfx.save_begin() != 0 { fail Bad { what: "cannot save graphics: ${c_text(gfx.Gfx.error())}" } }
+        gfx.as_save(r64(m + M_GAREA))
+        gfx.Gfx.save_memory()
+        gfx.sync_save(r64(m + M_GSYNC))
+        gfx.pipe_save(r64(m + M_GPIPE), r64(m + M_RAM))
+        if gfx.Gfx.save_end(p) != 0 { fail Bad { what: "cannot save graphics: ${c_text(gfx.Gfx.error())}" } }
+    }
+}
+
+pub fn load_graphics(m: u64, path: str) needs { std.Unsafe, gfx.Os, gfx.Gfx } fails { Bad } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { what: "bad path" } }
+        if gfx.Gfx.load_begin(p) != 0 { fail Bad { what: "cannot load graphics: ${c_text(gfx.Gfx.error())}" } }
+        gfx.as_load(r64(m + M_GAREA))
+        gfx.Gfx.load_memory()
+        gfx.sync_load(r64(m + M_GSYNC))
+        gfx.pipe_load(r64(m + M_GPIPE), r64(m + M_RAM))
+        if gfx.Gfx.load_end() != 0 { fail Bad { what: "cannot load graphics: ${c_text(gfx.Gfx.error())}" } }
+    }
+}
+
 priv fn c_text(p: u64) -> str needs { std.Unsafe } {
     let b = std.bytes.Bytes.new()
     while r8(p + b.len()) != 0 { b.push_byte(r8(p + b.len()).to_u8()) }
@@ -89,4 +114,5 @@ pub fn screenshot(path: str) needs { std.Unsafe, Os, HvSnap, gfx.Gfx } fails { B
     put_all(fd, line, head.len())?
     put_all(fd, buf, need)?
     let _ = Os.close(fd)
+    say("bloodsim: shot saved")
 }

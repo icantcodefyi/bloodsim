@@ -125,9 +125,11 @@ pub fn clone_file(from: str, to: str) needs { HvSnap } fails { Bad } {
 
 pub const WRITABLE: [str; 3] = ["cache", "userdata", "metadata"]
 
-pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os } fails { Bad } {
+pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } fails { Bad } {
     pause(m)
     defer resume(m)
+    // First: finishing the renderer's queued work can still write to guest RAM.
+    save_graphics(m, "$dir/snap/gfx.bin")?
     for s in 0..32u64 { Os.lock(dev_at(m, s) + D_LOCK) }
     defer unlock_all(m)
     w64(m + M_CNT, Os.ticks() - r64(m + M_VTOFF))
