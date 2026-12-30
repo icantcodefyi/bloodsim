@@ -24,11 +24,13 @@ pub shareable extern service Hv {
 
 pub shareable extern service Os {
     fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
     fn memset(dst: u64, v: i32, n: u64) -> u64 = "memset"
     fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
     fn close(fd: i32) -> i32 = "close"
     fn read(fd: i32, buf: u64, n: u64) -> i64 = "read"
+    fn pread(fd: i32, buf: u64, n: u64, off: i64) -> i64 = "pread"
     fn write(fd: i32, buf: u64, n: u64) -> i64 = "write"
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 = "lseek"
     fn poll(fds: u64, n: u32, timeout_ms: i32) -> i32 = "poll"

@@ -12,7 +12,7 @@ pub const M_GSYNC: u64 = 0x748
 pub const M_GAREA: u64 = 0x750
 /// Set once the renderer runs and any snapshot is loaded.
 pub const M_GREADY: u64 = 0x758
-/// Two NUL-terminated paths for the start-up thread: the emulator directory, then the snapshot.
+/// NUL-terminated paths for start-up threads: emulator directory, renderer snapshot, RAM snapshot.
 pub const M_GPATHS: u64 = 0x760
 
 /// Holds a CPU that touches a graphics device until the renderer is up. The rest of the guest runs
@@ -127,7 +127,7 @@ pub fn load_graphics(m: u64, path: str) needs { std.Unsafe, gfx.Os, gfx.Gfx } fa
     }
 }
 
-priv fn c_text(p: u64) -> str needs { std.Unsafe } {
+fn c_text(p: u64) -> str needs { std.Unsafe } {
     let b = std.bytes.Bytes.new()
     while r8(p + b.len()) != 0 { b.push_byte(r8(p + b.len()).to_u8()) }
     b.to_str() ?? "?"

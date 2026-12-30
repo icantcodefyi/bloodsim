@@ -171,12 +171,13 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     check(Hv.gic_create(cfg), "gic")?
     check(Hv.vm_map(mem, RAM, ram, 7), "hv_vm_map")?
     let paths = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
-    let text = "$emulator\u{0}$dir/snap/gfx.bin"
+    let text = "$emulator\u{0}$dir/snap/gfx.bin\u{0}$dir/snap/ram.bin"
     if text.len() >= PAGE { fail Bad { what: "paths are too long" } }
     for i in 0..text.len() { w8(paths + i, text.byte(i).to_u64()) }
     w64(m + M_GPATHS, paths)
     w64(m + M_GREADY, 0)
     spawn(m | T_GRAPHICS)
+    if restore { for i in 0..READERS { spawn(m | (T_READER + i)) } }
     // The guest counter continues from where the snapshot stopped.
     w64(m + M_VTOFF, Os.ticks() - r64(m + M_CNT))
     let n = r64(m + M_NCPU)
@@ -270,6 +271,7 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os,
 
 const T_VSOCK: u64 = 100
 const T_GRAPHICS: u64 = 101
+const T_READER: u64 = 110
 
 priv shareable extern service Threads {
     @c_symbol("bloodsim_thread")
@@ -285,6 +287,7 @@ pub fn bloodsim_thread(arg: u64) -> u64 {
         let job = arg & 0xfff
         if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) }
         else if job == T_GRAPHICS { graphics_main(m) }
+        else if job >= T_READER { read_ahead(m, job - T_READER) }
         else { vcpu_main(m, job) }
     }
     0

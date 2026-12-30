@@ -175,3 +175,33 @@ pub fn save(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } fail
 priv fn blank(p: u64) -> bool needs { std.Unsafe, HvSnap } { r64(p) == 0 && HvSnap.memcmp(p, p + 8, PAGE - 8) == 0 }
 
 priv fn unlock_all(m: u64) needs { Os } { for s in 0..32u64 { Os.unlock(dev_at(m, s) + D_LOCK) } }
+
+pub const READERS: u64 = 4
+const CHUNK: u64 = 0x400000
+
+/// Pulls the snapshot into the page cache, renderer state first, while the guest already runs.
+/// Without this a first restore pays for each page with its own disk read. `k` is this reader's
+/// share of the files' chunks.
+pub fn read_ahead(m: u64, k: u64) needs { std.Unsafe, Os } {
+    let gfx_path = r64(m + M_GPATHS) + c_text(r64(m + M_GPATHS)).len() + 1
+    let ram_path = gfx_path + c_text(gfx_path).len() + 1
+    let scratch = Os.mmap(0, CHUNK, 3, 0x1002, -1, 0)
+    for path in [gfx_path, ram_path] {
+        provide { std.mem.Arena } {
+            let p = std.ffi.CStr.from_str(c_text(path)) catch { _ => return }
+            let fd = Os.open(p, 0, 0)
+            if fd < 0 { return }
+            let size = Os.lseek(fd, 0, 2).to_u64()
+            let at = k * CHUNK
+            while at < size {
+                // SEEK_DATA: skip chunks that are entirely a hole.
+                let data = Os.lseek(fd, at.to_i64(), 4)
+                if data < 0 { break }
+                if data.to_u64() < at + CHUNK { let _ = Os.pread(fd, scratch, CHUNK, at.to_i64()) }
+                at += READERS * CHUNK
+            }
+            let _ = Os.close(fd)
+        }
+    }
+    let _ = Os.munmap(scratch, CHUNK)
+}
