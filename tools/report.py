@@ -26,7 +26,7 @@ for label, key, unit, digits in ROWS:
     s, b = statistics.median(stock[key]), statistics.median(blood[key])
     word = 'less' if unit in ('%', 'MB') else 'faster'
     r = s / b if b else 0
-    if 0.95 <= r <= 1.05:
+    if 0.95 <= r <= 1.05 or (unit == 'ms' and abs(s - b) <= 1):  # frame times are whole milliseconds
         note = 'the same'
     elif r > 1:
         note = f'**{r:.1f}× {word}**'
