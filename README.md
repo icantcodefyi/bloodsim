@@ -6,9 +6,9 @@ It boots the same Android 15 system image as the stock emulator, on Apple's Hype
 
 ![Android's home screen and Settings running in bloodsim](docs/window.png)
 
-[![The launch film: 24 seconds, with sound](docs/film.png)](https://github.com/icantcodefyi/bloodsim/releases/download/v0.1.0/bloodsim.mp4)
+[![The launch film: 28 seconds, with sound](docs/film.png)](https://github.com/icantcodefyi/bloodsim/releases/download/v0.1.0/bloodsim.mp4)
 
-[Watch the launch film](https://github.com/icantcodefyi/bloodsim/releases/download/v0.1.0/bloodsim.mp4) (24 seconds, with sound).
+[Watch the launch film](https://github.com/icantcodefyi/bloodsim/releases/download/v0.1.0/bloodsim.mp4) (28 seconds, with sound).
 
 ## Results
 
@@ -128,7 +128,7 @@ python3 tools/input_test.py
 
 ## The launch film
 
-[`film/`](film) holds the film, also written in Blood, for [Bloodshot](https://github.com/anomalyco/bloodshot). `tools/film.py` fills in the measured figures, so both races run at the speeds in the table.
+[`film/`](film) holds the film, also written in Blood, for [Bloodshot](https://github.com/anomalyco/bloodshot). `tools/film.py` fills in the measured figures, and the resume race runs in real time. The phone footage is a screen recording from inside bloodsim, made by `tools/tour.py`; the Settings shot plays at about half speed.
 
 ## Licence
 

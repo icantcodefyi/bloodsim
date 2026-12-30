@@ -1,128 +1,302 @@
-/// bloodsim launch film. Both races run on the clock, from the benchmark's medians.
-/// Copy to Bloodshot's src/examples/flagship; tools/film.py fills in FIGURES and does that.
+/// bloodsim launch film: ink, a pool of blood, and a real Android recorded inside the simulator.
+/// Every number is a benchmark median; tools/film.py fills in FIGURES and installs this file in Bloodshot.
 namespace bloodshot.bloodsim
 
 // FIGURES
 
-priv const INK: ui.Color = ui.Color.srgb(12u8, 11u8, 13u8, 1.0)
-priv const PAPER: ui.Color = ui.Color.srgb(244u8, 239u8, 232u8, 1.0)
-priv const GREY: ui.Color = ui.Color.srgb(150u8, 146u8, 150u8, 1.0)
-priv const TRACK: ui.Color = ui.Color.srgb(40u8, 37u8, 42u8, 1.0)
-priv const RED: ui.Color = ui.Color.srgb(236u8, 52u8, 58u8, 1.0)
+priv const GROUND: ui.Color = ui.Color.srgb(8u8, 5u8, 7u8, 1.0)
+priv const BONE: ui.Color = ui.Color.srgb(240u8, 226u8, 216u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(168u8, 138u8, 134u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(255u8, 40u8, 30u8, 1.0)
+priv const WINE: ui.Color = ui.Color.srgb(108u8, 16u8, 22u8, 1.0)
+priv const CARD: ui.Color = ui.Color.srgb(246u8, 37u8, 30u8, 1.0)
+priv const BLACK: ui.Color = ui.Color.srgb(12u8, 3u8, 4u8, 1.0)
+priv const SERIF: u8 = 16u8
 
-priv const CUT_1: u64 = 4000
-priv const CUT_2: u64 = 9000
-priv const CUT_3: u64 = 14000
-priv const CUT_4: u64 = 20000
-priv const END: u64 = 24000
-priv const LEAD: u64 = 800
-priv const LANE_W: f32 = 600.0
+priv const C_SCRATCH: u64 = 3000
+priv const C_APP: u64 = 4000
+priv const C_QS: u64 = 7000
+priv const C_FASTER: u64 = 8500
+priv const C_RESUME: u64 = 9500
+priv const C_BOOT: u64 = 13500
+priv const C_LIGHTER: u64 = 17000
+priv const C_TABLE: u64 = 18000
+priv const C_GRID: u64 = 21500
+priv const C_END: u64 = 24500
+priv const END: u64 = 28500
+priv const RACE_LEAD: f32 = 0.4
+priv const LEFT: f32 = 70.0
+priv const WIDE: f32 = 820.0
+
+/// Display type, shaped once.
+pub struct Type {
+    name: bloodshot.DisplayLine
+    scratch: bloodshot.DisplayLine
+    faster: bloodshot.DisplayLine
+    lighter: bloodshot.DisplayLine
+    digits: bloodshot.DisplayLine
+    small: bloodshot.DisplayLine
+}
 
 priv fn fade(c: ui.Color, a: f32) -> ui.Color { ui.Color { a: c.a * a, ..c } }
+priv fn unit(x: f32) -> f32 { std.num.min(std.num.max(x, 0.0), 1.0) }
+priv fn soft(x: f32) -> f32 { let u = unit(x); 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u) }
 
-priv fn arrive(t: u64, at_ms: u64) -> f32 {
-    let (y, _) = bloodshot.ease_eval(bloodshot.Ease.snap(), bloodshot.ramp(t, bloodshot.ms(at_ms), bloodshot.ms(700)))
-    y
-}
+priv fn since(now: f32, cut: u64) -> f32 { now - cut.to_f32() / 1000.0 }
+priv fn word(size: f32) -> bloodshot.DisplayFace { bloodshot.DisplayFace { slot: SERIF, size_pt: size, squeeze: 0.74 } }
 
 priv fn two(v: f32) -> str {
     let c = (v * 100.0 + 0.5).to_u64()
     "${c / 100}.${c % 100 / 10}${c % 10}"
 }
 
-priv struct Line { x: f32, y: f32, size: f32, face: u8, ink: ui.Color }
-
-priv fn say(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, l: Line) {
-    let style = bloodshot.TypeStyle.new(l.size, l.face, l.ink).tracking(if l.size > 30.0 { -0.03 } else { 0.0 })
-    stage.type_line(mut v, key, text, bloodshot.StyledTextSpec { x: l.x, y: l.y, style })
-}
-
 priv fn bar(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
     let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { fill: ink })
 }
 
-/// One lane of a race: a clock, a bar on the shared scale, and Android's screen when it is up.
-priv struct Lane { key: str, name: str, y: f32, took: f32, whole: f32, now: f32, ink: ui.Color }
+/// Small monospaced capitals. `align` is 0 left, 0.5 center, 1 right.
+priv fn label(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, x: f32, y: f32, align: f32, ink: ui.Color) {
+    let style = bloodshot.TypeStyle.new(13.0, ui.FACE_MONO, ink).tracking(0.09)
+    stage.type_line(mut v, key, text, bloodshot.StyledTextSpec { x: x - style.width(text) * align, y, style })
+}
 
-priv fn lane(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, l: Lane) {
-    let clock = if l.now < l.took { l.now } else { l.took }
-    say(mut v, mut stage, "${l.key}n", l.name, Line { x: 64.0, y: l.y, size: 20.0, face: ui.FACE_MEDIUM, ink: GREY })
-    // Every digit gets the same width, so the clock does not wobble as it counts.
-    let digits = "${two(clock)}s"
-    let x: f32 = 64.0
-    // The digit that arrives at ten seconds fades in.
-    let tenth = std.num.min(std.num.max((clock - 10.0) * 8.0, 0.0), 1.0)
-    for i in 0..digits.len() {
-        let c = digits[i..i + 1]
-        if c == "s" { x += 12.0 }
-        say(mut v, mut stage, "${l.key}c${i}", c, Line { x: if c == "1" { x + 5.0 } else { x }, y: l.y + 26.0, size: 54.0, face: ui.FACE_SEMIBOLD, ink: if clock >= 10.0 && i == 5 { fade(PAPER, tenth) } else { PAPER } })
-        x += if c == "." { 15.0 } else { 34.0 }
+/// The verdict under a number, large enough to read on a phone.
+priv fn caption(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, y: f32, ink: ui.Color) {
+    let style = bloodshot.TypeStyle.new(22.0, ui.FACE_MONO, ink).tracking(0.10)
+    stage.type_line(mut v, key, text, bloodshot.StyledTextSpec { x: 480.0 - style.width(text) * 0.5, y: y - 8.0, style })
+}
+
+/// The hairline and two labels that head every benchmark.
+priv fn header(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, left: str, right: str, s: f32) {
+    let u = soft(s / 0.5)
+    label(mut v, mut stage, "hl", left, LEFT, 44.0, 0.0, fade(ui.Color.srgb(255u8, 72u8, 58u8, 1.0), u))
+    label(mut v, mut stage, "hr", right, LEFT + WIDE, 44.0, 1.0, fade(DIM, u))
+    bar(mut v, "hb", LEFT, 66.0, WIDE * u, 1.0, fade(DIM, 0.45 * u))
+    bar(mut v, "hc", LEFT, 65.0, 46.0 * u, 2.0, fade(RED, u))
+}
+
+/// Glowing type: `draw` paints inside a layer that then blooms.
+priv fn glowing(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, flare: f32, draw: (mut ui.View<bloodshot.PreviewMsg>, mut bloodshot.Stage) -> ()) {
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    draw(mut v, mut stage)
+    bloodshot.HalationPass { tight_intensity: 0.55, wide_intensity: 0.42, wide_radius_px: 120.0, flare }.apply(mut stage)
+    stage.layer_end(v)
+}
+
+/// A number in fixed-width cells, centered on `x`, so it does not wobble while it counts.
+priv fn number(mut stage: bloodshot.Stage, set: bloodshot.DisplayLine, text: str, suffix: str, x: f32, y: f32, em: f32, ink: ui.Color) {
+    let scale = em / set.face.size_pt
+    let cell = em * 0.365
+    let point = em * 0.20
+    let tail = if suffix == "" { 0.0 } else { em * 0.40 }
+    let w: f32 = tail
+    for i in 0..text.len() { w += if text[i..i + 1] == "." { point } else { cell } }
+    let at: f32 = x - w * 0.5
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let dot = b == 46u8
+        let step = if dot { point } else { cell }
+        let glyph: u64 = if dot { 10 } else { (b - 48u8).to_u64() }
+        set.draw_glyph(mut stage, glyph, bloodshot.DisplaySpot { x: at + step * 0.5, y, scale, ink }, bloodshot.GlyphPose.identity())
+        at += step
     }
-    bar(mut v, "${l.key}t", 64.0, l.y + 104.0, LANE_W, 8.0, TRACK)
-    bar(mut v, "${l.key}b", 64.0, l.y + 104.0, LANE_W * clock / l.whole, 8.0, fade(l.ink, std.num.min(l.now / l.whole * 12.0, 1.0)))
-    let up = std.num.min(std.num.max((l.now - l.took) * 8.0, 0.0), 1.0)
-    let r = ui.Rect.new(744.0, l.y - 4.0, 54.0, 120.0)
-    let _ = bloodshot.draw_panel(mut v, "${l.key}s", r, bloodshot.PanelSpec { fill: TRACK })
-    stage.image(1u32, r, up)
+    if suffix == "s" { set.draw_glyph(mut stage, 11, bloodshot.DisplaySpot { x: at + em * 0.25, y, scale, ink }, bloodshot.GlyphPose.identity()) }
+    if suffix == "x" { set.draw_glyph(mut stage, 12, bloodshot.DisplaySpot { x: at + em * 0.22, y, scale, ink }, bloodshot.GlyphPose.identity()) }
 }
 
-priv struct Pair { key: str, name: str, y: f32, stock: f32, blood: f32, stock_label: str, blood_label: str }
-
-priv fn pair(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, p: Pair, u: f32) {
-    let label = fade(PAPER, u)
-    say(mut v, mut stage, "${p.key}n", p.name, Line { x: 64.0, y: p.y + 7.0, size: 20.0, face: ui.FACE_MEDIUM, ink: label })
-    let widest = std.num.max(p.stock, p.blood)
-    let w = 400.0 * u
-    bar(mut v, "${p.key}b", 340.0, p.y, w * p.blood / widest, 16.0, fade(RED, u))
-    bar(mut v, "${p.key}s", 340.0, p.y + 22.0, w * p.stock / widest, 16.0, fade(GREY, 0.55 * u))
-    say(mut v, mut stage, "${p.key}x", p.blood_label, Line { x: 352.0 + w * p.blood / widest, y: p.y - 3.0, size: 16.0, face: ui.FACE_SEMIBOLD, ink: label })
-    say(mut v, mut stage, "${p.key}y", p.stock_label, Line { x: 352.0 + w * p.stock / widest, y: p.y + 19.0, size: 16.0, face: ui.FACE_REGULAR, ink: fade(GREY, u) })
+priv fn ink(mut stage: bloodshot.Stage, now: f32, since: f32, x: f32, y: f32, strength: f32) {
+    let field = bloodshot.gpu.InkWater.new().with_ground(GROUND).with_drop(x, y)
+        .boosted(2.1, 1.5).stirred(0.45).emerged(0.35 + 0.65 * soft(since / 1.2))
+        .with_pulse(0, bloodshot.gpu.InkPulse.fired(x, y, now - since + 0.1, now, strength))
+    stage.ink_water(stage.canvas, field, now)
 }
 
-@derive(Copy)
-pub struct Launch { pub url_w: f32 }
+/// The name standing in a pool of blood.
+priv fn pool(r: Type, now: f32, s: f32, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ink(mut stage, now, s, 480.0, 250.0, 1.0)
+    let rise = bloodshot.MaskedRise { since_s: s - 0.35, gap_s: 0.045, response_s: 0.75 }
+    let spot = bloodshot.DisplaySpot { x: 480.0, y: 296.0, ink: RED }
+    let settle = 1.0 - soft((s - 0.3) / 2.2)
+    let mirror = bloodshot.MirrorReflect {
+        gap_pt: 5.0, opacity: 0.62 * soft((s - 1.0) / 0.7), depth_cap: 1.5, blur_px: 2.0
+        ripple_x_px: 20.0 + 46.0 * settle, ripple_y_px: 9.0 + 18.0 * settle, ripple_time_s: now * 1.4
+    }
+    mirror.draw(mut stage, v, r.name, spot)
+    // Once the letters stand clear of the surface, they start to burn.
+    let burn = soft((s - 1.5) / 0.9)
+    if burn > 0.0 {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        r.name.draw_with(mut stage, spot) { i, n => bloodshot.GlyphPose.identity() }
+        bloodshot.HalationPass { tight_intensity: 0.55 * burn, wide_intensity: 0.42 * burn, wide_radius_px: 120.0 }.apply(mut stage)
+        stage.layer_end(v)
+    } else {
+        rise.draw(mut stage, v, r.name, spot)
+    }
+    let line = soft((s - 0.05) / 0.6)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    bar(mut v, "surface", 480.0 - 330.0 * line, 299.0, 660.0 * line, 1.5, fade(RED, line * (0.35 + 0.65 * settle)))
+    bloodshot.HalationPass { tight_intensity: 0.6, wide_intensity: 0.5 }.apply(mut stage)
+    stage.layer_end(v)
+}
 
-impl bloodshot.Painter for Launch {
-    fn draw(_r: Launch, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
-        let t = sample.t_ns
-        let root_st = v.style(ui.Style { bg: .Some(INK) })
-        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            let fine = Line { x: 64.0, y: 490.0, size: 14.0, face: ui.FACE_REGULAR, ink: GREY }
-            if t < bloodshot.ms(CUT_1) {
-                let a = arrive(t, 250)
-                let b = arrive(t, 500)
-                let c = arrive(t, 1000)
-                say(mut v, mut stage, "o1", "An Android simulator", Line { x: 64.0, y: 186.0 + 26.0 * (1.0 - a), size: 50.0, face: ui.FACE_SEMIBOLD, ink: fade(PAPER, a) })
-                say(mut v, mut stage, "o2", "written in Blood", Line { x: 64.0, y: 244.0 + 26.0 * (1.0 - b), size: 50.0, face: ui.FACE_SEMIBOLD, ink: fade(RED, b) })
-                say(mut v, mut stage, "o3", "Android 15 on Apple silicon", Line { x: 66.0, y: 322.0, size: 20.0, face: ui.FACE_REGULAR, ink: fade(GREY, c) })
-                stage.image(2u32, ui.Rect.new(690.0, 42.0 + 36.0 * (1.0 - b), 197.0, 456.0), b)
-            } else if t < bloodshot.ms(CUT_3) {
-                let resume = t < bloodshot.ms(CUT_2)
-                let from = if resume { CUT_1 } else { CUT_2 }
-                let speed: f32 = if resume { 1.0 } else { 4.0 }
-                let go = bloodshot.ms(from + LEAD)
-                let now = if t > go { (t - go).to_f32() / 1000000000.0 * speed } else { 0.0 }
-                let stock = if resume { STOCK_RESUME } else { STOCK_BOOT }
-                let blood = if resume { BLOOD_RESUME } else { BLOOD_BOOT }
-                say(mut v, mut stage, "h", if resume { "Resume a saved Android" } else { "Boot from scratch" }, Line { x: 64.0, y: 48.0, size: 36.0, face: ui.FACE_SEMIBOLD, ink: PAPER })
-                say(mut v, mut stage, "sp", if resume { "Real time" } else { "Shown at 4x speed" }, Line { x: 66.0, y: 94.0, size: 16.0, face: ui.FACE_REGULAR, ink: GREY })
-                lane(mut v, mut stage, Lane { key: "b", name: "bloodsim", y: 156.0, took: blood, whole: stock, now, ink: RED })
-                lane(mut v, mut stage, Lane { key: "s", name: "Stock emulator", y: 318.0, took: stock, whole: stock, now, ink: GREY })
-                say(mut v, mut stage, "f", "Launch until Android answers. Median of ${if resume { "10" } else { "6" }} runs, no window, M4 Pro.", fine)
-            } else if t < bloodshot.ms(CUT_4) {
-                say(mut v, mut stage, "g", "Lighter, too", Line { x: 64.0, y: 48.0, size: 36.0, face: ui.FACE_SEMIBOLD, ink: PAPER })
-                pair(mut v, mut stage, PAIR_1, arrive(t, CUT_3 + 300))
-                pair(mut v, mut stage, PAIR_2, arrive(t, CUT_3 + 600))
-                pair(mut v, mut stage, PAIR_3, arrive(t, CUT_3 + 900))
-                pair(mut v, mut stage, PAIR_4, arrive(t, CUT_3 + 1200))
-                say(mut v, mut stage, "f2", "Red: bloodsim. Grey: stock emulator, which also emulates audio, Bluetooth and a modem.", fine)
+/// A full red card with one black word.
+priv fn card(line: bloodshot.DisplayLine, top: str, foot: str, s: f32, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    bar(mut v, "card", 0.0, 0.0, 960.0, 540.0, CARD)
+    label(mut v, mut stage, "ct", top, LEFT, 44.0, 0.0, BLACK)
+    label(mut v, mut stage, "cf", foot, LEFT + WIDE, 480.0, 1.0, BLACK)
+    bar(mut v, "cl", LEFT, 66.0, WIDE, 1.0, BLACK)
+    bar(mut v, "cm", LEFT, 470.0, WIDE, 1.0, BLACK)
+    let zoom = 1.0 + 0.035 * s
+    let land = bloodshot.WordLanding { since_s: s + 0.06, from_scale: 1.10, response_s: 0.34, from_track_em: 0.05 }
+    let em = line.face.size_pt
+    line.draw_with(mut stage, bloodshot.DisplaySpot { x: 480.0, y: line.baseline_for_center(270.0), scale: zoom, ink: BLACK }) { i, n => land.pose(i, n, em) }
+}
+
+/// The phone, filmed: footage recorded in the simulator, hung in front of silk.
+priv fn phone(s: f32, second: bool, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let push = if second { s / 1.5 } else { s / 3.0 }
+    let u = push * push * (3.0 - 2.0 * push)
+    stage.cards.begin(bloodshot.CardLens { focal_px: 1900.0, focus: 1.0, aperture: 46.0 })
+    stage.card(bloodshot.LensCard { source: 1u32, x: 960.0 - 90.0 * u, y: 540.0, z: 2.0, scale: 2.3, exposure: 0.85 })
+    let frame = (s * 60.0 + 0.5).to_u32()
+    if second {
+        stage.card(bloodshot.LensCard {
+            source: 3u32, frame: std.num.min(frame, 53u32), x: 760.0 + 60.0 * u, y: 1130.0 + 50.0 * u, z: 1.0, scale: 1.08 - 0.05 * u
+            yaw: 24.0 - 12.0 * u, pitch: 8.0, roll: -5.0 + 2.5 * u, tilt_focus: 0.6, matte_w: 900.0, matte_h: 2000.0, radius: 74.0, bevel: 5.0, shadow: 0.7
+        })
+    } else {
+        stage.card(bloodshot.LensCard {
+            source: 2u32, frame: std.num.min((s * 33.0 + 14.5).to_u32(), 275u32), x: 620.0 + 250.0 * u, y: 700.0 - 130.0 * u, z: 1.0, scale: 0.74 - 0.24 * u
+            yaw: -36.0 + 53.0 * u, pitch: 12.0 - 7.0 * u, roll: 7.0 - 9.0 * u, exposure: 0.8, tilt_focus: 0.7, matte_w: 900.0, matte_h: 2000.0, radius: 74.0, bevel: 5.0, shadow: 0.7
+        })
+    }
+    let a = soft((s - 0.15) / 0.5)
+    label(mut v, mut stage, "p1", if second { "WI-FI, SNAPSHOTS, GPU" } else { "ANDROID 15" }, LEFT + WIDE, 44.0, 1.0, fade(BONE, a))
+    label(mut v, mut stage, "p2", "RECORDED IN BLOODSIM", LEFT + WIDE, 480.0, 1.0, fade(BONE, 0.8 * a))
+}
+
+/// One pair of bars on a common scale: the stock emulator dull, bloodsim lit.
+priv fn track(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, name: str, value: str, y: f32, w: f32, lit: bool, a: f32) {
+    label(mut v, mut stage, "${key}n", name, LEFT, y - 20.0, 0.0, fade(if lit { BONE } else { DIM }, a))
+    label(mut v, mut stage, "${key}v", value, LEFT + WIDE, y - 20.0, 1.0, fade(if lit { RED } else { DIM }, a))
+    bar(mut v, "${key}t", LEFT, y, WIDE, 18.0, fade(WINE, 0.22 * a))
+    if lit {
+        glowing(mut v, mut stage, 0.0) { mut v, mut st => bar(mut v, "${key}b", LEFT, y, std.num.max(w, 0.5), 18.0, fade(RED, a)) }
+    } else {
+        bar(mut v, "${key}b", LEFT, y, std.num.max(w, 0.5), 18.0, fade(WINE, a))
+    }
+}
+
+/// Real time: both clocks start together and stop when their Android answers.
+priv fn resume(r: Type, now: f32, s: f32, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ink(mut stage, now, s, 480.0, 210.0, 0.9)
+    header(mut v, mut stage, "RESUME A SNAPSHOT", "REAL TIME", s)
+    let t = std.num.max(s - RACE_LEAD, 0.0)
+    let mine = std.num.min(t, BLOOD_RESUME)
+    let theirs = std.num.min(t, STOCK_RESUME)
+    let a = soft(s / 0.3)
+    glowing(mut v, mut stage, if t > BLOOD_RESUME { 1.0 - unit((t - BLOOD_RESUME) * 1.6) } else { 0.0 }) { mut v, mut st =>
+        number(mut st, r.digits, two(mine), "s", 480.0, 288.0, 210.0, fade(RED, a))
+    }
+    caption(mut v, mut stage, "rx", "${RESUME_TIMES} FASTER", 330.0, fade(BONE, soft((t - STOCK_RESUME) / 0.25)))
+    track(mut v, mut stage, "s", "STOCK EMULATOR", "${two(theirs)} S", 392.0, WIDE * theirs / STOCK_RESUME, false, a)
+    track(mut v, mut stage, "b", "BLOODSIM", "${two(mine)} S", 450.0, WIDE * mine / STOCK_RESUME, true, a)
+}
+
+/// The stock number first, in bone; then bloodsim's.
+priv fn boot(r: Type, now: f32, s: f32, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ink(mut stage, now, if s < 1.5 { s } else { s - 1.5 }, 480.0, 210.0, 0.9)
+    header(mut v, mut stage, "FULL BOOT", "MEDIAN OF 6", s)
+    let a = soft(s / 0.3)
+    let first = soft(s / 0.9)
+    let next = soft((s - 1.5) / 0.6)
+    if s < 1.5 {
+        number(mut stage, r.digits, two(STOCK_BOOT), "s", 480.0, 288.0, 210.0 * (1.14 - 0.14 * soft(s / 0.35)), fade(BONE, a))
+    } else {
+        glowing(mut v, mut stage, 1.0 - unit((s - 1.5) * 1.4)) { mut v, mut st =>
+            number(mut st, r.digits, two(BLOOD_BOOT), "s", 480.0, 288.0, 210.0 * (1.22 - 0.22 * soft((s - 1.5) / 0.4)), RED)
+        }
+    }
+    caption(mut v, mut stage, "bx", "${BOOT_TIMES} FASTER", 330.0, fade(BONE, soft((s - 2.0) / 0.3)))
+    track(mut v, mut stage, "s", "STOCK EMULATOR", "${two(STOCK_BOOT)} S", 392.0, WIDE * first, false, a)
+    let b = soft((s - 1.4) / 0.2)
+    track(mut v, mut stage, "b", "BLOODSIM", "${two(BLOOD_BOOT)} S", 450.0, WIDE * BLOOD_BOOT / STOCK_BOOT * next, true, b)
+}
+
+priv struct Row { name: str, stock: f32, blood: f32, stock_label: str, blood_label: str, times: str }
+
+priv fn row(i: u64, d: Row, s: f32, r: Type, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let y = 110.0 + 88.0 * i.to_f32()
+    let u = soft((s - 0.15 - 0.25 * i.to_f32()) / 0.7)
+    label(mut v, mut stage, "n${i}", d.name, LEFT, y + 12.0, 0.0, fade(BONE, u))
+    bar(mut v, "s${i}", 290.0, y + 4.0, std.num.max(330.0 * u, 0.5), 9.0, fade(WINE, u))
+    label(mut v, mut stage, "x${i}", d.stock_label, 730.0, y + 1.0, 1.0, fade(DIM, u))
+    label(mut v, mut stage, "y${i}", d.blood_label, 730.0, y + 21.0, 1.0, fade(BONE, u))
+    bar(mut v, "l${i}", LEFT, y + 62.0, WIDE, 1.0, fade(DIM, 0.25 * u))
+    glowing(mut v, mut stage, 0.0) { mut v, mut st =>
+        bar(mut v, "b${i}", 290.0, y + 23.0, std.num.max(330.0 * u * d.blood / d.stock, 0.5), 9.0, fade(RED, u))
+        number(mut st, r.small, d.times, "x", 836.0, y + 38.0, 58.0, fade(RED, u))
+    }
+}
+
+priv fn grid(r: Type, now: f32, s: f32, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ink(mut stage, now, s, 480.0, 270.0, 1.0)
+    let cells = [GRID_1, GRID_2, GRID_3, GRID_4]
+    for i in 0..4 {
+        let (value, name) = cells[i].clone()
+        let x = if i % 2 == 0 { 280.0 } else { 680.0 }
+        let y = if i < 2 { 220.0 } else { 420.0 }
+        let q = s - 0.1 - 0.5 * i.to_f32()
+        let u = soft(q / 0.35)
+        if q > 0.0 {
+            glowing(mut v, mut stage, 1.0 - unit(q * 1.8)) { mut v, mut st => number(mut st, r.digits, value, "x", x, y, 150.0, fade(RED, u)) }
+        }
+        label(mut v, mut stage, "g${i}", name, x, y + 22.0, 0.5, fade(BONE, u))
+    }
+}
+
+impl bloodshot.Painter for Type {
+    fn draw(r: Type, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let now = bloodshot.secs(sample.t_ns)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            // Bloom would turn the black ink on a red card brown.
+            let flat = false
+            for c in [C_SCRATCH, C_FASTER, C_LIGHTER] { flat = flat || (sample.t_ns >= bloodshot.ms(c) && sample.t_ns < bloodshot.ms(c + 1000)) }
+            let glow: f32 = if flat { 0.0 } else { 1.0 }
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { grain: 0.02, vignette: 0.24 * glow, ca_px: 0.7 * glow, bloom_intensity: 0.14 * glow, halation_intensity: 0.18 * glow, ..bloodshot.gpu.CinemaGrade.crimson_halation() })
+            if sample.t_ns < bloodshot.ms(C_SCRATCH) {
+                pool(r, now, now, mut stage, mut v)
+                label(mut v, mut stage, "t1", "AN ANDROID SIMULATOR FOR MAC", 480.0, 482.0, 0.5, fade(BONE, soft((now - 1.3) / 0.6)))
+            } else if sample.t_ns < bloodshot.ms(C_APP) {
+                card(r.scratch, "NO QEMU", "WRITTEN IN BLOOD", since(now, C_SCRATCH), mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_QS) {
+                phone(since(now, C_APP), false, mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_FASTER) {
+                phone(since(now, C_QS), true, mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_RESUME) {
+                card(r.faster, "THAN THE STOCK EMULATOR", "SAME ANDROID, SAME MAC", since(now, C_FASTER), mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_BOOT) {
+                resume(r, now, since(now, C_RESUME), mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_LIGHTER) {
+                boot(r, now, since(now, C_BOOT), mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_TABLE) {
+                card(r.lighter, "BECAUSE IT EMULATES LESS", "NO MODEM, BLUETOOTH, AUDIO OR CAMERA", since(now, C_LIGHTER), mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_GRID) {
+                let s = since(now, C_TABLE)
+                ink(mut stage, now, s, 760.0, 270.0, 0.6)
+                header(mut v, mut stage, "STOCK EMULATOR / BLOODSIM", "LOWER IS BETTER", s)
+                row(0, ROW_1, s, r, mut stage, mut v)
+                row(1, ROW_2, s, r, mut stage, mut v)
+                row(2, ROW_3, s, r, mut stage, mut v)
+                row(3, ROW_4, s, r, mut stage, mut v)
+            } else if sample.t_ns < bloodshot.ms(C_END) {
+                grid(r, now, since(now, C_GRID), mut stage, mut v)
             } else {
-                let a = arrive(t, CUT_4 + 150)
-                let b = arrive(t, CUT_4 + 450)
-                say(mut v, mut stage, "e1", "bloodsim", Line { x: 64.0, y: 176.0 + 26.0 * (1.0 - a), size: 84.0, face: ui.FACE_SEMIBOLD, ink: fade(RED, a) })
-                say(mut v, mut stage, "e2", "github.com/icantcodefyi/bloodsim", Line { x: 68.0, y: 288.0, size: 24.0, face: ui.FACE_MEDIUM, ink: fade(PAPER, b) })
-                say(mut v, mut stage, "e3", "Open source. Bring your own Android SDK.", Line { x: 68.0, y: 326.0, size: 18.0, face: ui.FACE_REGULAR, ink: fade(GREY, b) })
-                stage.image(3u32, ui.Rect.new(690.0, 42.0 + 36.0 * (1.0 - a), 197.0, 456.0), a)
+                let s = since(now, C_END)
+                pool(r, now, s, mut stage, mut v)
+                label(mut v, mut stage, "e1", "WRITTEN IN BLOOD", 480.0, 118.0, 0.5, fade(BONE, soft((s - 0.9) / 0.6)))
+                label(mut v, mut stage, "e2", "GITHUB.COM/ICANTCODEFYI/BLOODSIM", 480.0, 462.0, 0.5, fade(BONE, soft((s - 1.2) / 0.6)))
+                label(mut v, mut stage, "e3", "MEDIANS ON AN M4 PRO, AGAINST ANDROID EMULATOR 37.3.10", 480.0, 490.0, 0.5, fade(DIM, soft((s - 1.5) / 0.6)))
             }
         }
     }
@@ -130,49 +304,71 @@ impl bloodshot.Painter for Launch {
 
 priv fn soundtrack() -> audio.Buffer {
     let total = bloodshot.ms(END)
-    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), total)
-    score.drums(audio.Rack.braun_kit(), .Kick, 3u32, 10u32, "x.......x.......", "8.......6.......")
-    score.pluck(audio.Rack.glass_fm_pluck(), 1u32, 11u32, "1...3...5...3...", "6...4...5...4...", 4)
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), total)
+    let kit = audio.Rack.braun_kit()
+    let sub = audio.Rack.warm_analog_sub()
+    // A heartbeat under the title, then a pulse that stops dead for every red card.
+    sc.drums(kit, audio.PadRole.Kick, 1u32, 1u32, "....x..x....x..x", "....9..6....9..6")
+    sc.drums(kit, audio.PadRole.Kick, 3u32, 4u32, "x...x...x...x...", "9...7...9...7...")
+    sc.drums(kit, audio.PadRole.Kick, 6u32, 8u32, "x...x...x...x...", "9...7...9...7...")
+    sc.drums(kit, audio.PadRole.Kick, 10u32, 12u32, "x...x...x...x...", "9...7...9...7...")
+    sc.drums(kit, audio.PadRole.ClosedHat, 3u32, 4u32, "..x...x...x...xx", "..4...5...4...53")
+    sc.drums(kit, audio.PadRole.ClosedHat, 6u32, 8u32, "..x...x...x...xx", "..4...5...4...53")
+    sc.drums(kit, audio.PadRole.ClosedHat, 10u32, 12u32, "x.x.x.x.x.x.x.xx", "3.5.3.5.3.5.3.53")
+    sc.bass(sub, 3u32, 4u32, "1.....1...1.....", "8.....6...7.....", 1, 20.0)
+    sc.bass(sub, 6u32, 8u32, "1.....1...6.....", "8.....6...7.....", 1, 20.0)
+    sc.bass(sub, 10u32, 12u32, "1.....1...3...4.", "8.....6...7...6.", 1, 20.0)
+    for c in [C_SCRATCH, C_FASTER, C_LIGHTER] { sc.boom(audio.BoomSpec { at_ns: bloodshot.ms(c), vel: 1.0 }) }
+    sc.boom(audio.BoomSpec { at_ns: bloodshot.ms(500), vel: 0.7, midi: 26.0, decay_ms: 1400.0 })
+    sc.boom(audio.BoomSpec { at_ns: bloodshot.ms(C_END + 500), vel: 0.95, midi: 26.0, decay_ms: 2200.0 })
+    sc.braam(audio.BraamSpec { at_ns: bloodshot.ms(C_END + 350), dur_ns: bloodshot.ms(2600), midi: 26.0, vel: 0.7 })
     let mix = bloodshot.MixGraph.new(total, 48000u32)
-    mix.add_music(score.bounce_raw(audio.KitBank.empty()), bloodshot.ms(500), 0, total - bloodshot.ms(500), -10.0)
-    // A tick lands as each Android comes up: high for bloodsim, low for the stock emulator.
-    let resume = (CUT_1 + LEAD).to_f64() / 1000.0
-    let boot = (CUT_2 + LEAD).to_f64() / 1000.0
-    mix.foley.add_harmonic_tick(resume + BLOOD_RESUME.to_f64(), 880.0, 0.2, -9.0)
-    mix.foley.add_harmonic_tick(resume + STOCK_RESUME.to_f64(), 294.0, 0.2, -13.0)
-    mix.foley.add_harmonic_tick(boot + BLOOD_BOOT.to_f64() / 4.0, 880.0, 0.2, -9.0)
-    mix.foley.add_harmonic_tick(boot + STOCK_BOOT.to_f64() / 4.0, 294.0, 0.2, -13.0)
-    mix.foley.add_cinema_impact(CUT_4.to_f64() / 1000.0 + 0.15, 1.0, -14.0)
+    mix.add_music(sc.bounce_raw(audio.KitBank.empty()), 0, 0, total, -9.0)
+    for c in [C_SCRATCH, C_FASTER, C_LIGHTER, C_END + 350] { mix.foley.add_anticipation_riser(c.to_f64() / 1000.0, 0.7, -20.0) }
+    // The race ticks when each Android answers.
+    let go = C_RESUME.to_f64() / 1000.0 + RACE_LEAD.to_f64()
+    mix.foley.add_harmonic_tick(go + BLOOD_RESUME.to_f64(), 880.0, 0.0, -8.0)
+    mix.foley.add_harmonic_tick(go + STOCK_RESUME.to_f64(), 220.0, 0.0, -10.0)
+    mix.foley.add_cinema_impact(C_BOOT.to_f64() / 1000.0 + 1.5, 1.0, -12.0)
+    for i in 0..4 { mix.foley.add_harmonic_tick(C_TABLE.to_f64() / 1000.0 + 0.25 + 0.25 * i.to_f64(), 440.0 + 80.0 * i.to_f64(), 0.2, -17.0) }
+    for i in 0..4 { mix.foley.add_cinema_impact(C_GRID.to_f64() / 1000.0 + 0.1 + 0.5 * i.to_f64(), 1.0 + 0.12 * i.to_f64(), -15.0) }
     mix.bounce_report().buffer
 }
 
-priv fn build_scene(path: Option<str>) -> bloodshot.Scene<Launch> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+priv fn build_scene(path: Option<str>) -> bloodshot.Scene<Type> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let font = "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf"
+    if !bloodshot.register_font_file(font, SERIF) { fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "cannot load ${font}" } }
     let seq = bloodshot.Seq.new()
     let _ = seq.beat("Title")
-    for (at, name) in [(CUT_1, "Resume"), (CUT_2, "Boot"), (CUT_3, "Lighter"), (CUT_4, "End")] {
+    let cuts: Vec<u64> = []
+    for (at, name) in [(C_SCRATCH, "Scratch"), (C_APP, "App"), (C_QS, "Shade"), (C_FASTER, "Faster"), (C_RESUME, "Resume"), (C_BOOT, "Boot"), (C_LIGHTER, "Lighter"), (C_TABLE, "Table"), (C_GRID, "Grid"), (C_END, "End")] {
         seq.seek(bloodshot.ms(at))
+        cuts.push(bloodshot.ms(at))
         let _ = seq.beat(name)
     }
     seq.seek(bloodshot.ms(END))
+    cuts.push(bloodshot.ms(C_BOOT + 1500))
     let clips: Vec<bloodshot.AudioClip> = match path {
         .Some(wav) => {
             bloodshot.write_wav_i16(wav, soundtrack())?
-            [bloodshot.AudioClip.single(wav)]
+            [bloodshot.AudioClip { fade_out_ns: bloodshot.ms(900), ..bloodshot.AudioClip.single(wav) }]
         }
         .None => []
     }
-    bloodshot.Scene<Launch> {
+    bloodshot.Scene<Type> {
         title: "bloodsim", duration_ns: bloodshot.ms(END), tl: seq.compile_timeline()?
-        spec: bloodshot.CanvasSpec.hd1080p60()
-        rig: Launch { url_w: 0.0 }
-        auto_glide: true, audio: clips
-        images: [
-            bloodshot.ImageSpec { slot: 1u32, path: "target/bloodsim-home.png" }
-            bloodshot.ImageSpec { slot: 2u32, path: "target/bloodsim-window-home.png" }
-            bloodshot.ImageSpec { slot: 3u32, path: "target/bloodsim-window-app.png" }
-        ]
-        cuts: [bloodshot.ms(CUT_1), bloodshot.ms(CUT_2), bloodshot.ms(CUT_3), bloodshot.ms(CUT_4)]
-        holds: [bloodshot.Span { start_ns: bloodshot.ms(1800), end_ns: bloodshot.ms(CUT_4 + 4000) }]
+        spec: bloodshot.CanvasSpec { deep: true, ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Type {
+            name: bloodshot.DisplayLine.shape("BLOODSIM", word(176.0))?
+            scratch: bloodshot.DisplayLine.shape("FROM SCRATCH.", word(122.0))?
+            faster: bloodshot.DisplayLine.shape("FASTER.", word(190.0))?
+            lighter: bloodshot.DisplayLine.shape("LIGHTER.", word(190.0))?
+            digits: bloodshot.DisplayLine.shape("0123456789.s×", word(210.0))?
+            small: bloodshot.DisplayLine.shape("0123456789.s×", word(58.0))?
+        }
+        auto_glide: true, audio: clips, cuts
+        fonts: [bloodshot.FontSpec { slot: SERIF, spec: font }]
+        card_sources: ["target/bs_silk.png", "target/bs_app", "target/bs_qs"]
     }
 }
 
