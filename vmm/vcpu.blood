@@ -9,14 +9,20 @@ fn get(vcpu: u64, r: u64) -> u64 needs { Hv } {
 
 fn set(vcpu: u64, r: u64, v: u64) needs { Hv } { let _ = Hv.set_reg(vcpu, r.to_u32(), v) }
 
+/// goldfish_battery registers from 0x08: AC, status, health, present, capacity, voltage, temperature,
+/// charge, voltage max, current max, current, average, full charge, cycles. Always charging, at 100%.
+const BATTERY_REGS: [u32; 14] = [1, 1, 1, 1, 100, 5000000, 250, 3000000, 5000000, 1500000, 900000, 900000, 3000000, 10]
+
 priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { return virtio_read(m, (a - VIRTIO) / 0x200, a & 0x1ff, size) }
+    if a >= ECAM && a < ECAM + 0x100000 { return pci_read(m, a - ECAM, size) }
     if a >= UART && a < UART + 0x1000 {
         let o = a - UART
         return if o == 0x18 { 0x90 }
             else if o >= 0xfe0 { r32(m + M_PRIMECELL + (o - 0xfe0)) }
             else { r32(m + M_UART + (o & 0xff)) }
     }
+    if a >= BATTERY + 8 && a < BATTERY + 0x40 { return BATTERY_REGS[(a - BATTERY - 8) / 4].to_u64() }
     if a >= RTC && a < RTC + 0x1000 {
         let o = a - RTC
         return if o == 0 { Os.time(0).to_u64() & 0xffffffff }
@@ -26,8 +32,9 @@ priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os } {
     0
 }
 
-priv fn mmio_write(m: u64, a: u64, v: u64) needs { std.Unsafe, Hv, Os } {
+priv fn mmio_write(m: u64, a: u64, v: u64, size: u64) needs { std.Unsafe, Hv, Os } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { virtio_write(m, (a - VIRTIO) / 0x200, a & 0x1ff, v); return }
+    if a >= ECAM && a < ECAM + 0x100000 { pci_write(m, a - ECAM, v, size); return }
     if a >= UART && a < UART + 0x1000 {
         let o = a - UART
         if o == 0 {
@@ -124,7 +131,7 @@ priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe
                 let rt = (esr >> 16) & 31
                 if esr & 0x1000000 == 0 { say("undecodable mmio at $ipa"); Os.exit(1) }
                 if esr & 0x40 != 0 {
-                    mmio_write(m, ipa, if rt == 31 { 0 } else { get(vcpu, rt) })
+                    mmio_write(m, ipa, if rt == 31 { 0 } else { get(vcpu, rt) }, size)
                 } else {
                     let v = mmio_read(m, ipa, size)
                     if rt != 31 { set(vcpu, rt, v) }

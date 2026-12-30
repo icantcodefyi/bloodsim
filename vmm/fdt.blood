@@ -127,6 +127,8 @@ pub fn board_dtb(cpus: u64, ram: u64, cmdline: str, initrd: u64, initrd_end: u64
     f.cells("clocks", [2])
     f.text("clock-names", "apb_pclk")
     f.end()
+    device(mut f, "goldfish_battery", "google,goldfish-battery", BATTERY.to_u32(), 0x1000, 0xb, 4)
+    f.end()
     for s in slots {
         f.begin("virtio_mmio@${std.text.show(s)}")
         f.text("compatible", "virtio,mmio")
@@ -135,6 +137,19 @@ pub fn board_dtb(cpus: u64, ram: u64, cmdline: str, initrd: u64, initrd_end: u64
         f.flag("dma-coherent")
         f.end()
     }
+    f.begin("pcie@${ECAM.to_u32()}")
+    f.text("compatible", "pci-host-ecam-generic")
+    f.text("device_type", "pci")
+    f.cells("#address-cells", [3])
+    f.cells("#size-cells", [2])
+    f.cells("bus-range", [0, 0])
+    f.cells("reg", [0, ECAM.to_u32(), 0, 0x100000])
+    f.cells("ranges", [
+        0x2000000, 0, PCI_MEM.to_u32(), 0, PCI_MEM.to_u32(), 0, 0x1000000,
+        0x3000000, (PCI_MEM64 >> 32).to_u32(), 0, (PCI_MEM64 >> 32).to_u32(), 0, (PCI_MEM64 >> 32).to_u32(), 0,
+    ])
+    f.flag("dma-coherent")
+    f.end()
     f.begin("chosen")
     f.text("bootargs", cmdline)
     f.text("stdout-path", "/pl011@${UART.to_u32()}")

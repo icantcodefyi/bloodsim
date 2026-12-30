@@ -5,6 +5,7 @@ pub const RAM: u64 = 0x40000000
 pub const GICD: u64 = 0x08000000
 pub const UART: u64 = 0x09000000
 pub const RTC: u64 = 0x09010000
+pub const BATTERY: u64 = 0x0a040000
 pub const VIRTIO: u64 = 0x0a000000
 pub const GICR: u64 = 0x10000000
 

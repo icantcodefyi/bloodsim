@@ -1,0 +1,66 @@
+/// A one-bus PCI host (ECAM) holding one device: goldfish's address-space device.
+/// BAR 0 is its control page. BARs 1-2 are the 64-bit area that host memory is mapped into.
+namespace vmm
+
+pub const ECAM: u64 = 0x3f000000
+pub const PCI_MEM: u64 = 0x20000000
+pub const PCI_MEM64: u64 = 0x800000000
+pub const AREA_SIZE: u64 = 0x400000000
+
+pub const M_PCI: u64 = 0x700
+const P_CMD: u64 = 0
+const P_BAR0: u64 = 8
+const P_BAR1: u64 = 16
+const P_LINE: u64 = 24
+
+/// Bus address bits 15..19 select the device; ours is number 1.
+const DEV: u64 = 0x8000
+
+priv fn config(m: u64, o: u64) -> u64 needs { std.Unsafe } {
+    let p = m + M_PCI
+    match o {
+        0x00 => 0xf153607d
+        0x04 => r64(p + P_CMD)
+        // Class "unassigned", revision 1.
+        0x08 => 0xff000001
+        0x10 => r64(p + P_BAR0)
+        0x14 => (r64(p + P_BAR1) & 0xffffffff) | 0xc
+        0x18 => r64(p + P_BAR1) >> 32
+        0x2c => 0xf153607d
+        0x3c => r64(p + P_LINE)
+        _ => 0
+    }
+}
+
+pub fn pci_read(m: u64, o: u64, size: u64) -> u64 needs { std.Unsafe } {
+    let mask = if size >= 4 { 0xffffffff } else { (1u64 << (8 * size)) - 1 }
+    if o & 0xfffff000 != DEV { return mask }
+    (config(m, o & 0xffc) >> (8 * (o & 3))) & mask
+}
+
+pub fn pci_write(m: u64, o: u64, v: u64, size: u64) needs { std.Unsafe } {
+    if o & 0xfffff000 != DEV { return }
+    let p = m + M_PCI
+    let reg = o & 0xffc
+    let shift = 8 * (o & 3)
+    let mask = (if size >= 4 { 0xffffffff } else { (1u64 << (8 * size)) - 1 }) << shift
+    let x = (config(m, reg) & ~mask) | ((v << shift) & mask)
+    // Writing all ones and reading back the size mask is how the guest sizes a BAR.
+    match reg {
+        0x04 => w64(p + P_CMD, x & 0x506)
+        0x10 => w64(p + P_BAR0, x & 0xfffff000)
+        0x14 => w64(p + P_BAR1, ((r64(p + P_BAR1) & ~0xffffffffu64) | x) & ~(AREA_SIZE - 1))
+        0x18 => w64(p + P_BAR1, (x << 32) & ~(AREA_SIZE - 1))
+        0x3c => w64(p + P_LINE, x & 0xff)
+        _ => {}
+    }
+}
+
+/// Offset of `a` in the control page, or -1 when it is elsewhere or decoding is off.
+pub fn pci_control(m: u64, a: u64) -> i64 needs { std.Unsafe } {
+    let bar = r64(m + M_PCI + P_BAR0)
+    if r64(m + M_PCI + P_CMD) & 2 == 0 || bar == 0 || a < bar || a >= bar + 0x1000 { return -1 }
+    (a - bar).to_i64()
+}
+
+pub fn area_base(m: u64) -> u64 needs { std.Unsafe } { r64(m + M_PCI + P_BAR1) }

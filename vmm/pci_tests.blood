@@ -1,0 +1,25 @@
+namespace vmm
+
+test "the guest can size and place both BARs" {
+    provide { std.Unsafe, Os } {
+        let m = Os.mmap(0, 0x8000, 3, 0x1002, -1, 0)
+        let d: u64 = 0x8000
+        assert pci_read(m, 0, 4) == 0xffffffff
+        assert pci_read(m, d, 2) == 0x607d
+        assert pci_read(m, d + 2, 2) == 0xf153
+        pci_write(m, d + 0x10, 0xffffffff, 4)
+        assert pci_read(m, d + 0x10, 4) == 0xfffff000
+        pci_write(m, d + 0x14, 0xffffffff, 4)
+        pci_write(m, d + 0x18, 0xffffffff, 4)
+        assert pci_read(m, d + 0x14, 4) == 0xc
+        assert pci_read(m, d + 0x18, 4) == 0xfffffffc
+        pci_write(m, d + 0x10, 0x20000000, 4)
+        pci_write(m, d + 0x14, 0, 4)
+        pci_write(m, d + 0x18, 8, 4)
+        assert area_base(m) == PCI_MEM64
+        assert pci_control(m, 0x20000004) == -1
+        pci_write(m, d + 4, 2, 2)
+        assert pci_control(m, 0x20000004) == 4
+        assert pci_control(m, 0x20001000) == -1
+    }
+}
