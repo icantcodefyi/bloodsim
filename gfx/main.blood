@@ -1,0 +1,184 @@
+/// Starts the renderer headless and drives it as a guest would, through the device registers:
+/// a renderControl handshake, a posted frame read back as RGBA, address-space pings and a fence.
+namespace gfx
+
+const W: u64 = 1080
+const H: u64 = 2400
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.mem.Arena, std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let a = std.os.args()
+        if a.len() < 1 {
+            say("usage: gfx EMULATOR_DIR [FRAME.rgba]")
+            return 2
+        }
+        let g = guest_boot()
+        let hub = connect_renderer(
+            g.ctx, GuestFns.host_ptr(), GuestFns.map(), GuestFns.unmap(), g.sync, g.area
+        )
+        let dir = std.ffi.CStr.from_str(a[0]) catch { std.Malformed => { say("bad path"); return 2 } }
+        let r = Gfx.start(hub, dir, W.to_i32(), H.to_i32(), 35, 3, stock_features())
+        if r != 0i32 {
+            say("renderer start failed ($r): ${c_text(Gfx.error())}")
+            return 1
+        }
+        let ok = handshake(g) && frame(g, if a.len() > 1 { a[1] } else { "" }) && services(g)
+            && address_space(g) && sync(g)
+        // Exits without unloading: the library's static destructors race its own threads.
+        Gfx.stop()
+        say(if ok { "all passed" } else { "FAILED" })
+        Os.exit(if ok { 0i32 } else { 1i32 })
+        0
+    }
+}
+
+priv fn say(s: str) needs { std.Unsafe, Os } {
+    let p = pages(16384)
+    let n = if s.len() > 16000 { 16000 } else { s.len() }
+    for i in 0..n { w8(p + i, s.byte(i).to_u64()) }
+    w8(p + n, 10)
+    let _ = Os.write(1, p, n + 1)
+    let _ = Os.munmap(p, 16384)
+}
+
+priv fn c_text(p: u64) -> str needs { std.Unsafe } {
+    let n: u64 = 0
+    while std.ffi.Ptr.from_raw<u8>(p + n).read() != 0u8 { n = n + 1 }
+    text(p, n)
+}
+
+priv fn text(p: u64, n: u64) -> str needs { std.Unsafe } {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(std.ffi.Ptr.from_raw<u8>(p + i).read()) }
+    std.text.from_utf8_lossy(v)
+}
+
+/// Sends a renderControl packet of 32-bit arguments on pipe 0.
+priv fn call(g: Guest, op: u64, args: [u64]) -> bool needs { std.Unsafe, Os, Vmm, Gfx } {
+    let p = at(g, DATA)
+    let len = 8 + args.len() * 4
+    w32(p, op)
+    w32(p + 4, len)
+    for i in 0..args.len() { w32(p + 8 + i * 4, args[i]) }
+    guest_transfer_all(g, 0, 4, DATA, len)
+}
+
+/// Reads `len` reply bytes on pipe 0 to the start of `DATA`.
+priv fn reply(g: Guest, len: u64) -> bool needs { std.Unsafe, Os, Vmm, Gfx } {
+    guest_transfer_all(g, 0, 6, DATA, len)
+}
+
+priv fn handshake(g: Guest) -> bool needs { std.Unsafe, Os, Vmm, Gfx } {
+    let d = at(g, DATA)
+    say("open pipe:opengles -> ${guest_open(g, 0, "pipe:opengles")}")
+    // The stream starts with 32 bits of client flags.
+    w32(d, 0)
+    if !guest_transfer_all(g, 0, 4, DATA, 4) { return false }
+    if !call(g, 10000, []) || !reply(g, 4) { return false }
+    say("rcGetRendererVersion -> ${r32(d)}")
+    if !call(g, 10001, [4, 4]) || !reply(g, 12) { return false }
+    say("rcGetEGLVersion -> ${r32(d)}.${r32(d + 4)}, returned ${r32(d + 8)}")
+    // rcGetHostExtensionsString(bufferSize, buffer): what the guest's GL library keys off.
+    if !call(g, 10069, [8192, 8192]) || !reply(g, 8196) { return false }
+    say("rcGetHostExtensionsString -> ${c_text(d)}")
+    true
+}
+
+/// Colour of test pixel (x, y) as little-endian RGBA; every row and column is distinguishable.
+priv fn pixel(x: u64, y: u64) -> u64 {
+    (x & 0xff) | ((y & 0xff) << 8) | ((((x >> 8) << 4) | (y >> 8)) << 16) | 0xff000000
+}
+
+/// Posts a known image as the guest's composer would, and compares what comes back.
+priv fn frame(g: Guest, path: str) -> bool needs { std.mem.Arena, std.Unsafe, Os, Vmm, Gfx } {
+    let d = at(g, DATA)
+    if !call(g, 10012, [W, H, 0x1908]) || !reply(g, 4) { return false }
+    let cb = r32(d)
+    say("rcCreateColorBuffer ${W}x$H -> handle $cb")
+    let bytes = W * H * 4
+    let head = [cb, 0, 0, W, H, 0x1908, 0x1401, bytes]
+    w32(d, 10024)
+    w32(d + 4, 8 + head.len() * 4 + bytes)
+    for i in 0..head.len() { w32(d + 8 + i * 4, head[i]) }
+    for y in 0..H { for x in 0..W { w32(d + 40 + (y * W + x) * 4, pixel(x, y)) } }
+    if !guest_transfer_all(g, 0, 4, DATA, 40 + bytes) || !reply(g, 4) { return false }
+    say("rcUpdateColorBuffer -> ${r32(d)}")
+    if !call(g, 10018, [cb]) { return false }
+    // rcFBPost has no reply, so a later query shows it has run.
+    if !call(g, 10000, []) || !reply(g, 4) { return false }
+    say("frame posted: ${Gfx.has_frame()}")
+    let w: u32 = 0
+    let h: u32 = 0
+    let need: u64 = 0
+    let _ = Gfx.read_frame(0, 0, mut w, mut h, mut need)
+    let out = pages(need + 1)
+    let r = Gfx.read_frame(out, need, mut w, mut h, mut need)
+    let wrong: u64 = 0
+    if need == bytes { for y in 0..H { for x in 0..W {
+        if r32(out + (y * W + x) * 4) != pixel(x, y) { wrong = wrong + 1 }
+    } } }
+    say("read_frame -> $r, ${w}x$h, $need bytes, $wrong wrong pixels")
+    if path != "" {
+        let file = std.ffi.CStr.from_str(path) catch { std.Malformed => { return false } }
+        let fd = Os.open(file, 0x601, 0o644u32)
+        if Os.write(fd, out, need) != need.to_i64() { say("could not write $path"); return false }
+        let _ = Os.close(fd)
+    }
+    r == 0i32 && need == bytes && wrong == 0
+}
+
+/// The two helper pipes the guest's GL libraries hold open.
+priv fn services(g: Guest) -> bool needs { std.Unsafe, Os, Vmm, Gfx } {
+    let d = at(g, DATA)
+    let _ = guest_open(g, 1, "pipe:GLProcessPipe")
+    w32(d, 100)
+    if guest_transfer(g, 1, 4, DATA, 4) != 4i32 || guest_transfer(g, 1, 6, DATA, 8) != 8i32 {
+        return false
+    }
+    say("GLProcessPipe -> process id ${r64(d)}")
+    let _ = guest_open(g, 2, "pipe:refcount")
+    if !call(g, 10012, [16, 16, 0x1908]) || !reply(g, 4) { return false }
+    let cb = r32(d)
+    if guest_transfer(g, 2, 4, DATA, 4) != 4i32 { return false }
+    say("refcount holds colour buffer $cb")
+    guest_command_on(g, 2, 2) == 0i32 && guest_command_on(g, 1, 2) == 0i32
+}
+
+priv fn address_space(g: Guest) -> bool needs { std.Unsafe, Os, Gfx } {
+    // Host memory (type 5): the guest reserves a range and asks the host to back it.
+    let h = guest_as_open(g)
+    let kind = guest_as_ping(g, h, 0, 0, 5)
+    let (status, off, size) = guest_as_alloc(g, 100000)
+    let made = guest_as_ping(g, h, AREA_BASE + off, size, 1)
+    let (gpa, hva, len) = last_map(g)
+    say("host memory: handle $h, type -> $kind, alloc -> $status at $off, mapped ${len} bytes: ${made == 0 && gpa == AREA_BASE + off && hva != 0}")
+    let maps = live_maps(g)
+    let dropped = guest_as_ping(g, h, AREA_BASE + off, size, 2)
+    let ok = kind == 0 && status == 0 && made == 0 && len == size && maps == 1 && dropped == 0
+        && live_maps(g) == 0 && guest_as_free(g, off) == 0
+    // Graphics (type 0): the ring and buffer of an address-space GL stream.
+    let s = guest_as_open(g)
+    let graphics = guest_as_ping(g, s, 0, 0, 0)
+    let ring = guest_as_ping(g, s, 0, 0, 0)
+    let ring_size = r64(at(g, PING_INFO) + 8)
+    let buffer = guest_as_ping(g, s, 0, 0, 1)
+    let buffer_size = r64(at(g, PING_INFO) + 8)
+    say("graphics: type -> $graphics, ring $ring_size bytes at $ring, buffer $buffer_size bytes at $buffer, ${live_maps(g)} mappings")
+    ok && graphics == 0 && ring_size != 0 && buffer_size != 0
+}
+
+/// Asks the renderer to signal timeline 0x77. The fence handle is one it does not know, which it
+/// treats as already signalled; the reply still crosses its sync thread and the interrupt.
+priv fn sync(g: Guest) -> bool needs { std.Unsafe, Os, Vmm, Gfx } {
+    guest_trigger_wait(g, 0x1000, 0x1000, 0x77)
+    for _ in 0..10000u64 {
+        if sync_irq_level(g) != 0 {
+            let (timeline, cmd, arg) = guest_sync_next(g)
+            let (_, last, _) = guest_sync_next(g)
+            say("fence: command $cmd on timeline $timeline by $arg, then interrupt ${sync_irq_level(g)}")
+            return timeline == 0x77 && cmd == SYNC_TIMELINE_INC && last == 0 && sync_irq_level(g) == 0
+        }
+        let _ = Os.usleep(100)
+    }
+    false
+}

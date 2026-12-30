@@ -1,0 +1,198 @@
+/// goldfish_address_space: hands out ranges of a large PCI memory BAR and passes "pings" to the
+/// renderer, which maps host memory into those ranges (PCI 607d:f153 rev 1).
+///
+/// BAR0 is the 4 KiB register block modelled here. BAR1 is the area; nothing backs a range until
+/// the renderer asks the VMM to map it. The PCI config space belongs to the VMM, which must call
+/// `as_set_base` whenever the guest moves BAR1. The device raises no interrupt.
+namespace gfx
+
+/// Guards the block table only, and is never held across a renderer call: pings and
+/// deallocation callbacks allocate and free ranges themselves.
+const A_LOCK: u64 = 0
+const A_SIZE: u64 = 8
+const A_BASE: u64 = 16
+const A_COUNT: u64 = 24
+/// The registers, at their MMIO offsets.
+const A_REGS: u64 = 0x100
+/// Blocks sorted by offset and covering the whole area: u64 offset, size, used.
+const A_BLOCKS: u64 = 0x4000
+const BLOCK: u64 = 24
+const MAX_BLOCKS: u64 = 65536
+
+const R_STATUS: u64 = 4
+const R_PAGE_SIZE: u64 = 8
+const R_SIZE: u64 = 12
+const R_OFFSET: u64 = 20
+const R_PING: u64 = 28
+const R_PING_INFO: u64 = 32
+const R_HANDLE: u64 = 40
+const R_PHYS_START: u64 = 44
+const R_END: u64 = 52
+
+/// Apple silicon maps guest memory in 16 KiB steps, whatever page size the guest uses.
+const PAGE: u64 = 16384
+/// Reported as the offset when no range is free, and accepted as "anywhere".
+pub const AS_ANY: u64 = 0xffffffffffffffff
+
+const E_NOMEM: u64 = 12
+const E_INVAL: u64 = 22
+const E_NOSYS: u64 = 78
+
+/// Creates the device for a BAR1 of `area_size` bytes (a power of two; Google uses 8 GiB).
+pub fn as_new(area_size: u64) -> u64 needs { std.Unsafe, Os } {
+    let d = pages(A_BLOCKS + MAX_BLOCKS * BLOCK)
+    w64(d + A_SIZE, area_size)
+    as_reset(d)
+    d
+}
+
+/// Frees every range, as at guest reboot. Mappings are the renderer's to remove.
+pub fn as_reset(d: u64) needs { std.Unsafe, Os } {
+    Os.lock(d + A_LOCK)
+    set_block(d, 0, 0, r64(d + A_SIZE), 0)
+    w64(d + A_COUNT, 1)
+    w32(d + A_REGS + R_PAGE_SIZE, PAGE)
+    Os.unlock(d + A_LOCK)
+}
+
+/// Records the guest-physical address of BAR1.
+pub fn as_set_base(d: u64, gpa: u64) needs { std.Unsafe } { w64(d + A_BASE, gpa) }
+pub fn as_base(d: u64) -> u64 needs { std.Unsafe } { r64(d + A_BASE) }
+
+pub fn as_mmio_read(d: u64, off: u64, size: u64) -> u64 needs { std.Unsafe } {
+    if size != 4 || off & 3 != 0 || off >= R_END { return 0 }
+    r32(d + A_REGS + off)
+}
+
+pub fn as_mmio_write(d: u64, off: u64, size: u64, value: u64) needs { std.Unsafe, Os, Gfx } {
+    if size != 4 || off & 3 != 0 || off >= R_END { return }
+    if off == 0 { w32(d + A_REGS + R_STATUS, command(d, value & 0xffffffff)) }
+    else if off == R_PING { Gfx.as_ping(value.to_u32()) }
+    // The page size is the host's to choose; the driver rounds requests to what it reads back.
+    else if off != R_STATUS && off != R_PAGE_SIZE { w32(d + A_REGS + off, value) }
+}
+
+/// Reserves `size` bytes at `fixed`, or anywhere with AS_ANY. Returns the offset or AS_ANY.
+pub fn as_alloc(d: u64, size: u64, fixed: u64) -> u64 needs { std.Unsafe, Os } {
+    if size == 0 || size > r64(d + A_SIZE) { return AS_ANY }
+    Os.lock(d + A_LOCK)
+    let r = reserve(d, (size + PAGE - 1) & ~(PAGE - 1), fixed)
+    Os.unlock(d + A_LOCK)
+    r
+}
+
+/// Releases the range that starts at `offset`; false if none does.
+pub fn as_free(d: u64, offset: u64) -> bool needs { std.Unsafe, Os } {
+    Os.lock(d + A_LOCK)
+    let ok = release(d, offset)
+    Os.unlock(d + A_LOCK)
+    ok
+}
+
+priv fn command(d: u64, cmd: u64) -> u64 needs { std.Unsafe, Os, Gfx } {
+    let r = d + A_REGS
+    if cmd == 1 {
+        let size = r64(r + R_SIZE)
+        if size == 0 { return E_INVAL }
+        let off = as_alloc(d, size, AS_ANY)
+        w64_split(r + R_OFFSET, off)
+        if off == AS_ANY { return E_NOMEM }
+        w64_split(r + R_SIZE, (size + PAGE - 1) & ~(PAGE - 1))
+        0
+    } else if cmd == 2 {
+        let off = r64(r + R_OFFSET)
+        let start = r64(r + R_PHYS_START)
+        // Lets the renderer unmap the range while it is still reserved.
+        if start != 0 { Gfx.as_block_freed(start.wrapping_add(off)) }
+        if as_free(d, off) { 0 } else { E_INVAL }
+    } else if cmd == 3 {
+        w32(r + R_HANDLE, Gfx.as_gen_handle().to_u64())
+        0
+    } else if cmd == 4 {
+        Gfx.as_destroy_handle(r32(r + R_HANDLE).to_u32())
+        0
+    } else if cmd == 5 {
+        Gfx.as_tell_ping_info(r32(r + R_HANDLE).to_u32(), r64(r + R_PING_INFO))
+        0
+    } else { E_NOSYS }
+}
+
+/// The 64-bit registers sit on 4-byte boundaries.
+priv fn w64_split(a: u64, v: u64) needs { std.Unsafe } {
+    put_lo(a, v & 0xffffffff)
+    put_hi(a, v >> 32)
+}
+
+priv fn block(d: u64, i: u64) -> u64 { d + A_BLOCKS + i * BLOCK }
+
+priv fn set_block(d: u64, i: u64, off: u64, size: u64, used: u64) needs { std.Unsafe } {
+    let b = block(d, i)
+    w64(b, off)
+    w64(b + 8, size)
+    w64(b + 16, used)
+}
+
+/// Opens (or, going down, closes) a gap by moving the blocks from `from` to `to`.
+priv fn shift(d: u64, from: u64, to: u64) needs { std.Unsafe, Os } {
+    let n = r64(d + A_COUNT)
+    let _ = Os.memmove(block(d, to), block(d, from), (n - from) * BLOCK)
+    w64(d + A_COUNT, n + to - from)
+}
+
+/// Best fit, or the free block that contains `fixed`.
+priv fn reserve(d: u64, size: u64, fixed: u64) -> u64 needs { std.Unsafe, Os } {
+    let n = r64(d + A_COUNT)
+    if n + 2 > MAX_BLOCKS { return AS_ANY }
+    let best = n
+    let best_size: u64 = AS_ANY
+    for i in 0..n {
+        let b = block(d, i)
+        let off = r64(b)
+        let len = r64(b + 8)
+        if r64(b + 16) == 0 && len >= size {
+            if fixed == AS_ANY {
+                if len < best_size { best = i; best_size = len }
+            } else if fixed >= off && fixed - off <= len - size { best = i }
+        }
+    }
+    if best == n { return AS_ANY }
+    let i = best
+    let off = r64(block(d, i))
+    let len = r64(block(d, i) + 8)
+    let start = if fixed == AS_ANY { off } else { fixed }
+    let after = len - size - (start - off)
+    if after != 0 {
+        shift(d, i, i + 1)
+        set_block(d, i + 1, start + size, after, 0)
+    }
+    if start != off {
+        shift(d, i, i + 1)
+        set_block(d, i, off, start - off, 0)
+        set_block(d, i + 1, start, size, 1)
+    } else { set_block(d, i, start, size, 1) }
+    start
+}
+
+priv fn release(d: u64, offset: u64) -> bool needs { std.Unsafe, Os } {
+    for i in 0..r64(d + A_COUNT) {
+        let b = block(d, i)
+        if r64(b) == offset {
+            if r64(b + 16) == 0 { return false }
+            w64(b + 16, 0)
+            merge_next(d, i)
+            if i > 0 { merge_next(d, i - 1) }
+            return true
+        }
+    }
+    false
+}
+
+/// Joins block `i` with the next one if both are free.
+priv fn merge_next(d: u64, i: u64) needs { std.Unsafe, Os } {
+    if i + 1 >= r64(d + A_COUNT) { return }
+    let a = block(d, i)
+    let b = block(d, i + 1)
+    if r64(a + 16) != 0 || r64(b + 16) != 0 { return }
+    w64(a + 8, r64(a + 8) + r64(b + 8))
+    if i + 2 == r64(d + A_COUNT) { w64(d + A_COUNT, i + 1) } else { shift(d, i + 2, i + 1) }
+}

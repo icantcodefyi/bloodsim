@@ -1,0 +1,116 @@
+/// goldfish_sync: lets the host signal guest fence timelines (`google,goldfish-sync`).
+namespace gfx
+
+const Y_LOCK: u64 = 0
+const Y_HOST_PTR: u64 = 8
+const Y_SET_IRQ: u64 = 16
+const Y_CTX: u64 = 24
+const Y_BATCH: u64 = 40
+const Y_GUEST: u64 = 48
+/// Pending host commands: a ring of 24-byte records with free-running indices.
+const Y_RING: u64 = 56
+const Y_CAP: u64 = 64
+const Y_HEAD: u64 = 72
+const Y_TAIL: u64 = 80
+
+const RING_START: u64 = 4096
+const REC: u64 = 24
+
+/// Commands in `struct goldfish_sync_hostcmd`.
+pub const SYNC_TIMELINE_INC: u64 = 3
+const SYNC_TRIGGER_HOST_WAIT: u64 = 5
+
+/// Creates the device. `set_irq` may be called from renderer threads.
+pub fn sync_new(host_ptr: std.ffi.CFn<fn(u64, u64, u64) -> u64>, set_irq: std.ffi.CFn<fn(u64, u32) -> ()>, ctx: u64) -> u64 needs { std.Unsafe, Os } {
+    let d = pages(4096)
+    w64(d + Y_HOST_PTR, host_ptr.raw())
+    w64(d + Y_SET_IRQ, set_irq.raw())
+    w64(d + Y_CTX, ctx)
+    w64(d + Y_RING, pages(RING_START * REC))
+    w64(d + Y_CAP, RING_START)
+    d
+}
+
+pub fn sync_mmio_read(d: u64, off: u64, _size: u64) -> u64 needs { std.Unsafe, Os, Vmm } {
+    if off == 0 { next_command(d); 0 }
+    // The driver writes both page addresses and checks that they read back.
+    else if off == 0x08 { r32(d + Y_BATCH) }
+    else if off == 0x0c { r32(d + Y_BATCH + 4) }
+    else if off == 0x10 { r32(d + Y_GUEST) }
+    else if off == 0x14 { r32(d + Y_GUEST + 4) }
+    else { 0 }
+}
+
+pub fn sync_mmio_write(d: u64, off: u64, _size: u64, value: u64) needs { std.Unsafe, Os, Vmm, Gfx } {
+    // A write to 0 answers a host command that wanted a reply; this host never sends one.
+    if off == 0x04 { guest_command(d) }
+    else if off == 0x08 { put_lo(d + Y_BATCH, value) }
+    else if off == 0x0c { put_hi(d + Y_BATCH, value) }
+    else if off == 0x10 { put_lo(d + Y_GUEST, value) }
+    else if off == 0x14 { put_hi(d + Y_GUEST, value) }
+    else if off == 0x18 { sync_reset(d) }
+}
+
+/// Drops pending commands and lowers the IRQ.
+pub fn sync_reset(d: u64) needs { std.Unsafe, Os, Vmm } {
+    Os.lock(d + Y_LOCK)
+    w64(d + Y_HEAD, r64(d + Y_TAIL))
+    sync_irq(d, 0)
+    Os.unlock(d + Y_LOCK)
+}
+
+/// Queues a command for the guest. Callable from any thread; the queue grows as needed, since a
+/// lost timeline increment would hang the guest.
+pub fn sync_push(d: u64, cmd: u64, handle: u64, arg: u64) needs { std.Unsafe, Os, Vmm } {
+    Os.lock(d + Y_LOCK)
+    let cap = r64(d + Y_CAP)
+    if r64(d + Y_TAIL) - r64(d + Y_HEAD) == cap { grow(d, cap) }
+    let tail = r64(d + Y_TAIL)
+    let e = r64(d + Y_RING) + (tail % r64(d + Y_CAP)) * REC
+    w64(e, handle)
+    w64(e + 8, 0)
+    w32(e + 16, cmd)
+    w32(e + 20, arg)
+    w64(d + Y_TAIL, tail + 1)
+    sync_irq(d, 1)
+    Os.unlock(d + Y_LOCK)
+}
+
+priv fn grow(d: u64, cap: u64) needs { std.Unsafe, Os } {
+    let old = r64(d + Y_RING)
+    let new = pages(cap * 2 * REC)
+    let head = r64(d + Y_HEAD)
+    for i in 0..cap { let _ = Os.memcpy(new + i * REC, old + ((head + i) % cap) * REC, REC) }
+    let _ = Os.munmap(old, cap * REC)
+    w64(d + Y_RING, new)
+    w64(d + Y_CAP, cap * 2)
+    w64(d + Y_HEAD, 0)
+    w64(d + Y_TAIL, cap)
+}
+
+/// Copies the next command into the batch page. An all-zero command ends the guest's loop.
+priv fn next_command(d: u64) needs { std.Unsafe, Os, Vmm } {
+    let out = Vmm.host_ptr(r64(d + Y_HOST_PTR), r64(d + Y_CTX), r64(d + Y_BATCH), REC)
+    if out == 0 { return }
+    Os.lock(d + Y_LOCK)
+    let head = r64(d + Y_HEAD)
+    if head == r64(d + Y_TAIL) {
+        for i in 0..3u64 { w64(out + i * 8, 0) }
+        sync_irq(d, 0)
+    } else {
+        let _ = Os.memcpy(out, r64(d + Y_RING) + (head % r64(d + Y_CAP)) * REC, REC)
+        w64(d + Y_HEAD, head + 1)
+    }
+    Os.unlock(d + Y_LOCK)
+}
+
+/// Guest command page: u64 command, glsync, thread, timeline.
+priv fn guest_command(d: u64) needs { std.Unsafe, Vmm, Gfx } {
+    let p = Vmm.host_ptr(r64(d + Y_HOST_PTR), r64(d + Y_CTX), r64(d + Y_GUEST), 32)
+    if p == 0 || r64(p) != SYNC_TRIGGER_HOST_WAIT { return }
+    Gfx.sync_trigger_wait(r64(p + 8), r64(p + 16), r64(p + 24))
+}
+
+priv fn sync_irq(d: u64, level: u32) needs { std.Unsafe, Vmm } {
+    Vmm.set_irq(r64(d + Y_SET_IRQ), r64(d + Y_CTX), level)
+}

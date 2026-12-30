@@ -1,0 +1,141 @@
+/// Register-level tests. The renderer is not started, so `opengles` cannot be opened here.
+namespace gfx
+
+test "pipe: process pipe hands out its id once" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert guest_open(g, 0, "pipe:GLProcessPipe") == 19i32
+        assert guest_open(g, 1, "pipe:GLProcessPipe:arg") == 23i32
+        assert guest_transfer(g, 1, 6, DATA, 8) == 0i32
+        w32(at(g, DATA), 100)
+        assert guest_transfer(g, 1, 4, DATA, 4) == 4i32
+        assert guest_transfer(g, 1, 6, DATA, 8) == 8i32
+        assert r64(at(g, DATA)) == 2
+        assert guest_transfer(g, 1, 6, DATA, 8) == 0i32
+        assert guest_command_on(g, 1, 3) == 3i32
+        assert guest_command_on(g, 1, 2) == 0i32
+    }
+}
+
+test "pipe: bad requests get the driver's error codes" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert guest_open(g, 0, "pipe:nonesuch") == -1i32
+        assert guest_open(g, 1, "pipe:refcountx") == -1i32
+        assert guest_open(g, 2, "pipe:opengles") == -1i32
+        assert guest_open(g, 3, "pipe:refcount") == 14i32
+        // No such command, zero length, and an address outside RAM.
+        assert guest_command_on(g, 3, 9) == -1i32
+        assert guest_transfer(g, 3, 4, DATA, 0) == -1i32
+        assert guest_transfer(g, 3, 4, 0x1000, 4) == -1i32
+        // An id past the device's limit, through the open parameters left by pipe 3.
+        let c = at(g, r64(at(g, RAM_BASE + 0x1000)))
+        w32(c, 1)
+        w32(c + 4, 5000)
+        pipe_mmio_write(g.pipe, 0, 4, 5000)
+        assert r32(c + 8) == 0xfffffffd
+    }
+}
+
+test "pipe: a service name may arrive in pieces, and only its bytes are consumed" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert guest_open(g, 0, "pipe:GLProcessPipe") == 19i32
+        assert guest_command_on(g, 0, 2) == 0i32
+        // Opens without a name, then sends one that shares its write with a payload.
+        assert guest_command_on(g, 0, 1) == 0i32
+        let name = "pipe:refcount"
+        for i in 0..name.len() { w8(at(g, DATA + i), name.byte(i).to_u64()) }
+        w8(at(g, DATA + 13), 0)
+        assert guest_transfer(g, 0, 4, DATA, 5) == 5i32
+        assert guest_transfer(g, 0, 4, DATA + 5, 20) == 9i32
+        assert guest_command_on(g, 0, 3) == 2i32
+    }
+}
+
+test "pipe: the interrupt stays up until every signalled pipe is collected" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        pipe_mmio_write(g.pipe, 0x0c, 4, 2)
+        for i in 0..3u64 {
+            assert guest_open(g, i, "pipe:GLProcessPipe") == 19i32
+            // Both directions are ready, so each asks once and merges into one entry.
+            assert guest_command_on(g, i, 5) == 0i32
+            assert guest_command_on(g, i, 7) == 0i32
+        }
+        assert pipe_irq_level(g) == 1
+        assert pipe_mmio_read(g.pipe, 0x30, 4) == 2
+        assert r32(at(g, RAM_BASE)) == 0 && r32(at(g, RAM_BASE + 4)) == 6
+        assert r32(at(g, RAM_BASE + 8)) == 1
+        assert pipe_irq_level(g) == 1
+        // A closed pipe leaves the list.
+        assert guest_command_on(g, 2, 2) == 0i32
+        assert pipe_mmio_read(g.pipe, 0x30, 4) == 0
+        assert pipe_irq_level(g) == 0
+    }
+}
+
+test "pipe: reading the version closes every pipe" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert guest_open(g, 0, "pipe:refcount") == 14i32
+        assert guest_command_on(g, 0, 5) == 0i32
+        assert pipe_mmio_read(g.pipe, 0x24, 4) == 2
+        assert pipe_irq_level(g) == 0
+        assert pipe_mmio_read(g.pipe, 0x30, 4) == 0
+        assert guest_command_on(g, 0, 3) == -1i32
+        assert guest_command_on(g, 0, 2) == 0i32
+    }
+}
+
+test "sync: commands arrive in order across a growing queue" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert sync_mmio_read(g.sync, 0x08, 4) == 0x40020000
+        assert sync_mmio_read(g.sync, 0x14, 4) == 0
+        for i in 0..100u64 { sync_push(g.sync, SYNC_TIMELINE_INC, i, 1) }
+        for i in 0..50u64 { assert guest_sync_next(g) == (i, SYNC_TIMELINE_INC, 1) }
+        for i in 100..10000u64 { sync_push(g.sync, SYNC_TIMELINE_INC, i, 1) }
+        assert sync_irq_level(g) == 1
+        for i in 50..10000u64 { assert guest_sync_next(g) == (i, SYNC_TIMELINE_INC, 1) }
+        assert guest_sync_next(g) == (0, 0, 0)
+        assert sync_irq_level(g) == 0
+    }
+}
+
+test "address space: ranges are rounded, distinct and rejoined" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert guest_as_alloc(g, 0) == (22, 0, 0)
+        assert guest_as_alloc(g, 1) == (0, 0, 0x4000)
+        assert guest_as_alloc(g, 0x4001) == (0, 0x4000, 0x8000)
+        assert guest_as_alloc(g, 0x4000) == (0, 0xc000, 0x4000)
+        assert guest_as_free(g, 0x4000) == 0
+        assert guest_as_free(g, 0x4000) == 22
+        assert guest_as_free(g, 0x123) == 22
+        // The freed hole is the tighter fit.
+        assert guest_as_alloc(g, 0x4000) == (0, 0x4000, 0x4000)
+        assert guest_as_free(g, 0) == 0
+        assert guest_as_free(g, 0xc000) == 0
+        assert guest_as_free(g, 0x4000) == 0
+        assert guest_as_alloc(g, AREA_SIZE) == (0, 0, AREA_SIZE)
+        let (status, off, _) = guest_as_alloc(g, 0x4000)
+        assert status == 12 && off == AS_ANY
+    }
+}
+
+test "address space: fixed ranges" {
+    provide { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+        let g = guest_boot()
+        assert as_alloc(g.area, 0x4000, 0x10000) == 0x10000
+        assert as_alloc(g.area, 0x4000, 0x10000) == AS_ANY
+        assert as_alloc(g.area, 0x8000, 0xc000) == AS_ANY
+        assert as_alloc(g.area, 0x4000, AREA_SIZE) == AS_ANY
+        assert as_alloc(g.area, 0x4000, AREA_SIZE - 0x4000) == AREA_SIZE - 0x4000
+        assert as_alloc(g.area, 0x10000, 0) == 0
+        assert as_free(g.area, 0x10000)
+        assert as_free(g.area, 0)
+        assert as_free(g.area, AREA_SIZE - 0x4000)
+        assert as_alloc(g.area, AREA_SIZE, AS_ANY) == 0
+    }
+}

@@ -13,8 +13,12 @@ fn set(vcpu: u64, r: u64, v: u64) needs { Hv } { let _ = Hv.set_reg(vcpu, r.to_u
 /// charge, voltage max, current max, current, average, full charge, cycles. Always charging, at 100%.
 const BATTERY_REGS: [u32; 14] = [1, 1, 1, 1, 100, 5000000, 250, 3000000, 5000000, 1500000, 900000, 900000, 3000000, 10]
 
-priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os } {
+priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { return virtio_read(m, (a - VIRTIO) / 0x200, a & 0x1ff, size) }
+    if a >= PIPE && a < PIPE + 0x1000 { return gfx.pipe_mmio_read(r64(m + M_GPIPE), a - PIPE, size) }
+    if a >= SYNC && a < SYNC + 0x1000 { return gfx.sync_mmio_read(r64(m + M_GSYNC), a - SYNC, size) }
+    let ctl = pci_control(m, a)
+    if ctl >= 0 { return gfx.as_mmio_read(r64(m + M_GAREA), ctl.to_u64(), size) }
     if a >= ECAM && a < ECAM + 0x100000 { return pci_read(m, a - ECAM, size) }
     if a >= UART && a < UART + 0x1000 {
         let o = a - UART
@@ -32,9 +36,17 @@ priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os } {
     0
 }
 
-priv fn mmio_write(m: u64, a: u64, v: u64, size: u64) needs { std.Unsafe, Hv, Os } {
+priv fn mmio_write(m: u64, a: u64, v: u64, size: u64) needs { std.Unsafe, Hv, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { virtio_write(m, (a - VIRTIO) / 0x200, a & 0x1ff, v); return }
-    if a >= ECAM && a < ECAM + 0x100000 { pci_write(m, a - ECAM, v, size); return }
+    if a >= PIPE && a < PIPE + 0x1000 { gfx.pipe_mmio_write(r64(m + M_GPIPE), a - PIPE, size, v); return }
+    if a >= SYNC && a < SYNC + 0x1000 { gfx.sync_mmio_write(r64(m + M_GSYNC), a - SYNC, size, v); return }
+    let ctl = pci_control(m, a)
+    if ctl >= 0 { gfx.as_mmio_write(r64(m + M_GAREA), ctl.to_u64(), size, v); return }
+    if a >= ECAM && a < ECAM + 0x100000 {
+        pci_write(m, a - ECAM, v, size)
+        gfx.as_set_base(r64(m + M_GAREA), area_base(m))
+        return
+    }
     if a >= UART && a < UART + 0x1000 {
         let o = a - UART
         if o == 0 {
@@ -79,7 +91,7 @@ priv fn hypercall(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, Os } {
     set(vcpu, 0, ret)
 }
 
-pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
+pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
     let _ = Os.qos(0x21, 0)
     let c = m + M_CPUS + cpu * 0x20
     let vcpu: u64 = 0
@@ -115,7 +127,7 @@ pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
     }
 }
 
-priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
+priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
     let c = m + M_CPUS + cpu * 0x20
     loop {
         if r64(m + M_PAUSE) != 0 { park(m, cpu, vcpu) }

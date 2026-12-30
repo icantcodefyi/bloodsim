@@ -1,0 +1,57 @@
+/// Raw memory, libc and VMM callback access shared by the devices.
+///
+/// A device is a zeroed anonymous mapping addressed by a plain `u64`, so vCPU threads and
+/// renderer threads can share it. Offsets named `*_LOCK` hold an `os_unfair_lock`.
+namespace gfx
+
+pub shareable extern service Os {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn memmove(dst: u64, src: u64, n: u64) -> u64 = "memmove"
+    fn write(fd: i32, buf: u64, n: u64) -> i64 = "write"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn exit(code: i32) = "_exit"
+    fn lock(l: u64) = "os_unfair_lock_lock"
+    fn unlock(l: u64) = "os_unfair_lock_unlock"
+}
+
+/// The callbacks a VMM supplies. `ctx` is whatever it registered with the device.
+pub shareable extern service Vmm {
+    /// Host address of guest-physical `[gpa, gpa+len)`, or 0 unless all of it is guest RAM.
+    @indirect fn host_ptr(fp: u64, ctx: u64, gpa: u64, len: u64) -> u64
+    /// Drives a level interrupt. Runs under the device lock: it must not call the device.
+    @indirect fn set_irq(fp: u64, ctx: u64, level: u32)
+    @indirect fn map(fp: u64, ctx: u64, gpa: u64, hva: u64, size: u64)
+    @indirect fn unmap(fp: u64, ctx: u64, gpa: u64, size: u64)
+}
+
+@inline(always)
+pub fn r8(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read().to_u64() }
+@inline(always)
+pub fn r32(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read().to_u64() }
+@inline(always)
+pub fn r64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline(always)
+pub fn w8(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v.to_u8()) }
+@inline(always)
+pub fn w32(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write((v & 0xffffffff).to_u32()) }
+@inline(always)
+pub fn w64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+/// Replaces the low or high half of a 64-bit cell.
+pub fn put_lo(a: u64, v: u64) needs { std.Unsafe } { w32(a, v) }
+pub fn put_hi(a: u64, v: u64) needs { std.Unsafe } { w32(a + 4, v) }
+
+/// Zeroed pages, or a process exit: no device can run without its state block.
+pub fn pages(len: u64) -> u64 needs { std.Unsafe, Os } {
+    let p = Os.mmap(0, len, 3, 0x1002, -1, 0)
+    if p == 0xffffffffffffffff { Os.exit(70) }
+    p
+}
+
+pub fn copy_in(dst: u64, src: [u8]) needs { std.Unsafe } {
+    for i in 0..src.len() { w8(dst + i, src[i].to_u64()) }
+}

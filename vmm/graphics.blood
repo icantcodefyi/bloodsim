@@ -1,0 +1,92 @@
+/// Connects the goldfish graphics devices and Google's host renderer to the machine.
+namespace vmm
+
+pub const PIPE: u64 = 0x0a060000
+pub const SYNC: u64 = 0x0a070000
+pub const PIPE_SPI: u64 = 0x14
+pub const SYNC_SPI: u64 = 0x15
+
+/// Host addresses of the device models; rebuilt on every start.
+pub const M_GPIPE: u64 = 0x740
+pub const M_GSYNC: u64 = 0x748
+pub const M_GAREA: u64 = 0x750
+
+pub shareable extern service Callbacks {
+    @c_symbol("bloodsim_host_ptr")
+    fn host_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bloodsim_set_irq")
+    fn set_irq() -> std.ffi.CFn<fn(u64, u32) -> ()>
+    @c_symbol("bloodsim_map")
+    fn map() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("bloodsim_unmap")
+    fn unmap() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+@c_fn("bloodsim_host_ptr")
+pub fn bloodsim_host_ptr(m: u64, gpa: u64, len: u64) -> u64 {
+    provide { std.Unsafe } { host_of(m & ~0xfffu64, gpa, len) }
+}
+
+/// A device's context is the state block, whose low bits are free to carry the SPI number.
+@c_fn("bloodsim_set_irq")
+pub fn bloodsim_set_irq(ctx: u64, level: u32) {
+    provide { Hv } { let _ = Hv.gic_set_spi((32 + (ctx & 0xfff)).to_u32(), level != 0) }
+}
+
+@c_fn("bloodsim_map")
+pub fn bloodsim_map(_m: u64, gpa: u64, hva: u64, size: u64) {
+    provide { std.Unsafe, Hv, Os } {
+        let rc = Hv.vm_map(hva, gpa, size, 3)
+        if rc != 0 { say("bloodsim: cannot map host memory $hva at $gpa, size $size: $rc") }
+    }
+}
+
+@c_fn("bloodsim_unmap")
+pub fn bloodsim_unmap(_m: u64, gpa: u64, size: u64) {
+    provide { std.Unsafe, Hv, Os } {
+        let rc = Hv.vm_unmap(gpa, size)
+        if rc != 0 { say("bloodsim: cannot unmap $gpa, size $size: $rc") }
+    }
+}
+
+/// Creates the devices and starts the renderer from the SDK's `emulator` directory.
+pub fn start_graphics(m: u64, emulator: str) needs { std.Unsafe, Os, gfx.Os, gfx.Gfx, Callbacks } fails { Bad } {
+    provide { std.mem.Arena } {
+        let pipe = gfx.pipe_new(Callbacks.host_ptr(), Callbacks.set_irq(), m | PIPE_SPI)
+        let sync = gfx.sync_new(Callbacks.host_ptr(), Callbacks.set_irq(), m | SYNC_SPI)
+        let area = gfx.as_new(AREA_SIZE)
+        w64(m + M_GPIPE, pipe)
+        w64(m + M_GSYNC, sync)
+        w64(m + M_GAREA, area)
+        let hub = gfx.connect_renderer(m, Callbacks.host_ptr(), Callbacks.map(), Callbacks.unmap(), sync, area)
+        let dir = std.ffi.CStr.from_str(emulator) catch { _ => fail Bad { what: "bad emulator path" } }
+        if gfx.Gfx.start(hub, dir, 1080, 2400, 35, 3, gfx.stock_features()) != 0 {
+            fail Bad { what: "cannot start the renderer from $emulator: ${c_text(gfx.Gfx.error())}" }
+        }
+    }
+}
+
+priv fn c_text(p: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    while r8(p + b.len()) != 0 { b.push_byte(r8(p + b.len()).to_u8()) }
+    b.to_str() ?? "?"
+}
+
+/// Writes the latest frame as `path`: a header line "WIDTH HEIGHT", then top-down RGBA bytes.
+pub fn screenshot(path: str) needs { std.Unsafe, Os, HvSnap, gfx.Gfx } fails { Bad } {
+    let w: u32 = 0
+    let h: u32 = 0
+    let need: u64 = 0
+    let _ = gfx.Gfx.read_frame(0, 0, mut w, mut h, mut need)
+    if need == 0 { fail Bad { what: "no frame yet" } }
+    let buf = Os.mmap(0, need, 3, 0x1002, -1, 0)
+    if gfx.Gfx.read_frame(buf, need, mut w, mut h, mut need) != 0 { fail Bad { what: "cannot read the frame" } }
+    let fd = open_out(path)?
+    let head = std.bytes.Bytes.new()
+    head.push_str("$w $h\n")
+    let line = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+    copy_in(line, head.view_of())
+    put_all(fd, line, head.len())?
+    put_all(fd, buf, need)?
+    let _ = Os.close(fd)
+}

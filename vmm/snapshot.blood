@@ -7,7 +7,7 @@ const M_REGS: u64 = 0x8000
 const R_SIMD: u64 = 0x200
 const R_SYS: u64 = 0x400
 const R_ICC: u64 = 0x600
-const PAGE: u64 = 16384
+pub const PAGE: u64 = 16384
 
 const SYS_REGS: [u16; 38] = [
     0x8012u16, 0xc080u16, 0xc082u16, 0xc100u16, 0xc101u16, 0xc102u16, 0xc108u16, 0xc109u16, 0xc10au16, 0xc10bu16,
@@ -94,7 +94,7 @@ pub fn park(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
     }
 }
 
-priv fn open_out(path: str) -> i32 needs { Os } fails { Bad } {
+fn open_out(path: str) -> i32 needs { Os } fails { Bad } {
     provide { std.mem.Arena } {
         let p = std.ffi.CStr.from_str(path) catch { _ => fail Bad { what: "bad path" } }
         let fd = Os.open(p, 0x601, 0o600)
@@ -103,7 +103,7 @@ priv fn open_out(path: str) -> i32 needs { Os } fails { Bad } {
     }
 }
 
-priv fn put_all(fd: i32, from: u64, n: u64) needs { Os } fails { Bad } {
+fn put_all(fd: i32, from: u64, n: u64) needs { Os } fails { Bad } {
     let at: u64 = 0
     while at < n {
         let left = n - at

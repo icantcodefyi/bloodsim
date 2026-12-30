@@ -129,6 +129,10 @@ pub fn board_dtb(cpus: u64, ram: u64, cmdline: str, initrd: u64, initrd_end: u64
     f.end()
     device(mut f, "goldfish_battery", "google,goldfish-battery", BATTERY.to_u32(), 0x1000, 0xb, 4)
     f.end()
+    device(mut f, "goldfish_pipe", "google,android-pipe\ngeneric,android-pipe", PIPE.to_u32(), 0x2000, PIPE_SPI.to_u32(), 4)
+    f.end()
+    device(mut f, "goldfish_sync", "google,goldfish-sync\ngeneric,goldfish-sync", SYNC.to_u32(), 0x2000, SYNC_SPI.to_u32(), 4)
+    f.end()
     for s in slots {
         f.begin("virtio_mmio@${std.text.show(s)}")
         f.text("compatible", "virtio,mmio")

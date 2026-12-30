@@ -1,4 +1,5 @@
-/// virtio-vsock, used to expose the guest's adbd (vsock port 5555) as a local TCP port.
+/// virtio-vsock: exposes the guest's adbd (vsock port 5555) as a local TCP port, and serves the
+/// text services that Android's emulator HALs look for on host port 5000.
 namespace vmm
 
 /// Connection records: 64 of 0x40 bytes at m + M_CONNS.
@@ -10,8 +11,10 @@ const C_PEER_ALLOC: u64 = 24
 const C_PEER_FWD: u64 = 32
 const C_TX: u64 = 40
 const C_FWD: u64 = 48
+const C_GPORT: u64 = 56
 const CONNS: u64 = 64
 const ADB_PORT: u64 = 5555
+pub const SERVICE_PORT: u64 = 5000
 const BUF_ALLOC: u64 = 0x40000
 
 priv fn conn(m: u64, i: u64) -> u64 { m + M_CONNS + i * 0x40 }
@@ -28,7 +31,7 @@ priv fn send(m: u64, slot: u64, c: u64, op: u64, data: u64, len: u64) -> bool ne
             w64(h, 2)
             w64(h + 8, 3)
             w32(h + 16, r64(c + C_HPORT))
-            w32(h + 20, ADB_PORT)
+            w32(h + 20, r64(c + C_GPORT))
             w32(h + 24, len)
             w16(h + 28, 1)
             w16(h + 30, op)
@@ -44,16 +47,68 @@ priv fn send(m: u64, slot: u64, c: u64, op: u64, data: u64, len: u64) -> bool ne
     true
 }
 
+priv fn record(m: u64, c: u64) -> u64 { m + M_SERVICES + (c - (m + M_CONNS)) / 0x40 * 0x4000 }
+
+/// Whether the guest has posted a receive buffer.
+priv fn rx_free(m: u64, slot: u64) -> bool needs { std.Unsafe } {
+    let q = dev_at(m, slot) + D_QUEUES
+    let avail = host_of(m, r64(q + Q_AVAIL), 4)
+    r64(q + Q_READY) != 0 && avail != 0 && r16(avail + 2) != r64(q + Q_LAST)
+}
+
+/// Sends what a text service has ready, as far as the guest's buffers allow.
+priv fn flush(m: u64, slot: u64, c: u64) needs { std.Unsafe, Hv, Os } {
+    let s = record(m, c)
+    let scratch = m + M_SERVICES + CONNS * 0x4000
+    while gfx.service_ready(s) > 0 && rx_free(m, slot) {
+        let used = r64(c + C_TX).wrapping_sub(r64(c + C_PEER_FWD)) & 0xffffffff
+        let room = r64(c + C_PEER_ALLOC).saturating_sub(used)
+        if room == 0 { return }
+        let n = gfx.service_read(s, scratch, if room < 4096 { room } else { 4096 })
+        let _ = send(m, slot, c, 5, scratch, n)
+        w64(c + C_TX, r64(c + C_TX).wrapping_add(n))
+    }
+}
+
+/// A guest connection request: accepted on the service port, refused elsewhere.
+priv fn accept_guest(m: u64, slot: u64, hport: u64, gport: u64, alloc: u64, fwd: u64, op: u64) needs { std.Unsafe, Hv, Os } {
+    for i in 0..CONNS {
+        let c = conn(m, i)
+        if r64(c + C_STATE) == 0 {
+            let _ = Os.memset(c, 0, 0x40)
+            w64(c + C_HPORT, hport)
+            w64(c + C_GPORT, gport)
+            w64(c + C_PEER_ALLOC, alloc)
+            w64(c + C_PEER_FWD, fwd)
+            if op == 1 && hport == SERVICE_PORT {
+                w64(c + C_STATE, 2)
+                gfx.service_open(record(m, c), 0)
+                let _ = send(m, slot, c, 2, 0, 0)
+            } else { let _ = send(m, slot, c, 3, 0, 0) }
+            return
+        }
+    }
+}
+
 priv fn drop_conn(c: u64) needs { std.Unsafe, Os } {
-    let _ = Os.close(r64(c + C_FD).to_i32())
+    if r64(c + C_HPORT) != SERVICE_PORT { let _ = Os.close(r64(c + C_FD).to_i32()) }
     w64(c + C_STATE, 0)
 }
 
 pub fn wake(m: u64) needs { std.Unsafe, Os } { let _ = Os.write(r32(m + M_PIPE + 4).to_i32(), m + M_PIPE, 1) }
 
 fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
-    if qi != 1 { wake(m); return }
     let d = dev_at(m, slot)
+    if qi != 1 {
+        Os.lock(d + D_LOCK)
+        for i in 0..CONNS {
+            let c = conn(m, i)
+            if r64(c + C_STATE) == 2 && r64(c + C_HPORT) == SERVICE_PORT { flush(m, slot, c) }
+        }
+        Os.unlock(d + D_LOCK)
+        wake(m)
+        return
+    }
     let q = d + D_QUEUES + 0x40
     Os.lock(d + D_LOCK)
     let any = false
@@ -65,6 +120,11 @@ fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
         let left: u64 = 0
         let op: u64 = 0
         let first = true
+        let hport: u64 = 0
+        let gport: u64 = 0
+        let alloc: u64 = 0
+        let fwd: u64 = 0
+        let known = true
         q_walk(m, q, head) { h, len, _w =>
             let body = h
             let n = len
@@ -72,10 +132,13 @@ fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
                 first = false
                 op = r16(h + 30)
                 left = r32(h + 24)
-                let port = r32(h + 20)
+                gport = r32(h + 16)
+                hport = r32(h + 20)
+                alloc = r32(h + 36)
+                fwd = r32(h + 40)
                 for i in 0..CONNS {
                     let x = conn(m, i)
-                    if r64(x + C_STATE) != 0 && r64(x + C_HPORT) == port { c = x }
+                    if r64(x + C_STATE) != 0 && r64(x + C_HPORT) == hport && r64(x + C_GPORT) == gport { c = x }
                 }
                 if c != 0 {
                     w64(c + C_PEER_ALLOC, r32(h + 36))
@@ -87,7 +150,8 @@ fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
             }
             if n > left { n = left }
             if c != 0 && op == 5 && n > 0 {
-                let at: u64 = 0
+                let at: u64 = if hport == SERVICE_PORT { n } else { 0 }
+                if hport == SERVICE_PORT && !gfx.service_write(record(m, c), body, n) { known = false }
                 while at < n {
                     let k = Os.write(r64(c + C_FD).to_i32(), body + at, n - at)
                     if k <= 0 { break }
@@ -98,11 +162,17 @@ fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
             left -= n
         }
         q_push(m, q, head, 0)
-        if c != 0 && (op == 3 || op == 4) {
+        if c == 0 {
+            if op != 0 && op != 3 { accept_guest(m, slot, hport, gport, alloc, fwd, op) }
+        } else if !known {
+            let _ = send(m, slot, c, 3, 0, 0)
+            drop_conn(c)
+        } else if (op == 3 || op == 4) {
             if op == 4 { let _ = send(m, slot, c, 3, 0, 0) }
             drop_conn(c)
-        } else if c != 0 && (op == 5 || op == 7) {
+        } else if (op == 5 || op == 7) {
             let _ = send(m, slot, c, 6, 0, 0)
+            if hport == SERVICE_PORT { flush(m, slot, c) }
         }
     }
     if any { raise(m, slot) }
@@ -147,7 +217,7 @@ pub fn vsock_loop(m: u64, slot: u64, port: u64) needs { std.Unsafe, Hv, Os } {
         for i in 0..CONNS {
             let c = conn(m, i)
             let room = r64(c + C_PEER_ALLOC) > (r64(c + C_TX).wrapping_sub(r64(c + C_PEER_FWD)) & 0xffffffff)
-            if r64(c + C_STATE) == 2 && room {
+            if r64(c + C_STATE) == 2 && room && r64(c + C_HPORT) != SERVICE_PORT {
                 w32(fds + 8 * n, r64(c + C_FD))
                 w32(fds + 8 * n + 4, 1)
                 w64(scratch + 0x31000 + 8 * n, c)
@@ -172,6 +242,7 @@ pub fn vsock_loop(m: u64, slot: u64, port: u64) needs { std.Unsafe, Hv, Os } {
                         // Kept in the state block, so a restored guest never sees a port reused.
                         w64(m + M_NEXT_PORT, r64(m + M_NEXT_PORT) + 1)
                         w64(c + C_HPORT, 1024 + r64(m + M_NEXT_PORT))
+                        w64(c + C_GPORT, ADB_PORT)
                         w64(c + C_STATE, 1)
                         placed = send(m, slot, c, 1, 0, 0)
                         if !placed { w64(c + C_STATE, 0) }

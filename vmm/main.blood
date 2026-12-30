@@ -10,7 +10,7 @@ pub const VIRTIO: u64 = 0x0a000000
 pub const GICR: u64 = 0x10000000
 
 /// Machine-state block layout.
-pub const STATE_SIZE: u64 = 0x40000
+pub const STATE_SIZE: u64 = 0x144000
 pub const M_RAM: u64 = 0
 pub const M_RAM_SIZE: u64 = 8
 pub const M_NCPU: u64 = 16
@@ -32,6 +32,8 @@ pub const M_CPUS: u64 = 0x100
 pub const M_UART: u64 = 0x400
 pub const M_PRIMECELL: u64 = 0x600
 pub const M_CONNS: u64 = 0x1000
+/// One 16 KiB text-service record per connection, then a page of scratch.
+pub const M_SERVICES: u64 = 0x40000
 
 struct Bad { what: str }
 
@@ -123,8 +125,9 @@ priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fa
     let _ = map_file("$dir/snap/ram.bin", false, mem)?
     for s in 0..32u64 { w64(dev_at(m, s) + D_LOCK, 0) }
     for i in 0..64u64 {
-        let state = m + M_CONNS + i * 0x40 + 16
-        if r64(state) != 0 { w64(state, 3) }
+        // Text services carry on; adb connections lost their host socket.
+        let c = m + M_CONNS + i * 0x40
+        if r64(c + 16) != 0 && r64(c + 8) != SERVICE_PORT { w64(c + 16, 3) }
     }
     for i in 0..0x40u64 / 8 { w64(m + M_VCPUS + 8 * i, 0) }
     w64(m + M_LOCK, 0)
@@ -134,7 +137,7 @@ priv fn warm(m: u64, mem: u64, dir: str) needs { std.Unsafe, Os, std.sys.Fs } fa
     w64(m + M_RESTORED, 1)
 }
 
-priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads } fails { Bad, std.sys.IoError, std.Malformed } {
+priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator: str) needs { std.Unsafe, Hv, HvSnap, Os, std.sys.Fs, Threads, Callbacks, gfx.Os, gfx.Gfx } fails { Bad, std.sys.IoError, std.Malformed } {
     let t0 = Os.ticks()
     let m = Os.mmap(0, STATE_SIZE, 3, 0x1002, -1, 0)
     let mem = Os.mmap(0, ram, 3, 0x1002, -1, 0)
@@ -167,6 +170,7 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool) needs { s
     check(Hv.gic_set_redist(cfg, GICR), "gic redistributor")?
     check(Hv.gic_create(cfg), "gic")?
     check(Hv.vm_map(mem, RAM, ram, 7), "hv_vm_map")?
+    start_graphics(m, emulator)?
     // The guest counter continues from where the snapshot stopped.
     w64(m + M_VTOFF, Os.ticks() - r64(m + M_CNT))
     let n = r64(m + M_NCPU)
@@ -189,9 +193,9 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool) needs { s
 
 priv fn num(w: Vec<str>, i: u64) -> u64 { if i < w.len() { std.num.parse_u64(w[i]) ?? 0 } else { 0 } }
 
-/// Reads line commands from stdin: `save`, `stop`, `stats`, `key CODE`, `tap X Y`,
+/// Reads line commands from stdin: `save`, `shot FILE`, `stop`, `stats`, `key CODE`, `tap X Y`,
 /// `swipe X0 Y0 X1 Y1 MS`. Touch coordinates are 0..=32767.
-priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os } {
+priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } {
     let b = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
     let line = std.bytes.Bytes.new()
     while true {
@@ -207,7 +211,7 @@ priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os } {
     }
 }
 
-priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os } {
+priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } {
     let w = text.split(" ")
     match w[0] {
         "save" => {
@@ -215,6 +219,7 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os 
             try { save(m, dir)? } catch { Bad { what } => say("bloodsim: $what") }
             say("bloodsim: saved in ${(Os.ticks() - t) / 24000} ms")
         }
+        "shot" => try { screenshot(if w.len() > 1 { w[1] } else { "frame.rgba" })? } catch { Bad { what } => say("bloodsim: $what") }
         "stop" => Os.exit(0)
         "stats" => {
             let exits: u64 = 0
@@ -256,7 +261,7 @@ priv shareable extern service Threads {
 /// Thread entry. The state block is page aligned, so the low bits of `arg` name the job.
 @c_fn("bloodsim_thread")
 pub fn bloodsim_thread(arg: u64) -> u64 {
-    provide { std.Unsafe, Hv, HvSnap, Os } {
+    provide { std.Unsafe, Hv, HvSnap, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
         let m = arg & ~0xfffu64
         let job = arg & 0xfff
         if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) } else { vcpu_main(m, job) }
@@ -269,12 +274,18 @@ priv fn spawn(arg: u64) needs { Threads } {
     let _ = Threads.create(mut tid, 0, Threads.entry(), arg)
 }
 
+/// The SDK's emulator directory, which holds the renderer.
+priv fn emulator_dir() -> str needs { std.sys.Env } {
+    let sdk = std.sys.Env.var("ANDROID_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/Library/Android/sdk"
+    "$sdk/emulator"
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, Hv, HvSnap, Os, Threads } {
+    provide { std.sys.Host, std.Unsafe, Hv, HvSnap, Os, Threads, Callbacks, gfx.Os, gfx.Gfx } {
         let a = std.os.args()
         if a.len() < 1 { say("usage: bloodsim VM_DIR [ADB_PORT] [restore]"); return 2 }
         let port = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 5601 } else { 5601 }
-        try { start(a[0], port, 4, 0x100000000, a.len() > 2 && a[2] == "restore")? } catch {
+        try { start(a[0], port, 4, 0x100000000, a.len() > 2 && a[2] == "restore", emulator_dir())? } catch {
             Bad { what } => { say("bloodsim: $what"); return 1 }
             _ => { say("bloodsim: cannot read the VM directory"); return 1 }
         }

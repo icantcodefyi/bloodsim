@@ -1,0 +1,244 @@
+/// A stand-in guest for the demo and tests: fake RAM, interrupt lines, and the parts of the
+/// goldfish Linux drivers that talk to the devices' registers.
+namespace gfx
+
+pub const RAM_BASE: u64 = 0x40000000
+const RAM_SIZE: u64 = 0x2000000
+const SIGNALLED: u64 = RAM_BASE
+const OPEN_PARAMS: u64 = RAM_BASE + 0x1000
+/// One command page per pipe id.
+const COMMANDS: u64 = RAM_BASE + 0x2000
+const SYNC_BATCH: u64 = RAM_BASE + 0x20000
+const SYNC_GUEST: u64 = RAM_BASE + 0x20100
+pub const PING_INFO: u64 = RAM_BASE + 0x21000
+/// Scratch space for pipe data.
+pub const DATA: u64 = RAM_BASE + 0x100000
+pub const AREA_BASE: u64 = 0x800000000
+pub const AREA_SIZE: u64 = 0x200000000
+/// `MAX_BUFFERS_PER_COMMAND` in the Linux driver.
+const RW_PAGES: u64 = 336
+
+/// Per-device callback contexts: RAM address and interrupt level.
+const X_RAM: u64 = 0
+const X_IRQ: u64 = 8
+/// The last mapping requested, and how many are live.
+const X_MAP_GPA: u64 = 16
+const X_MAP_HVA: u64 = 24
+const X_MAP_SIZE: u64 = 32
+const X_MAPS: u64 = 40
+
+@derive(Copy)
+pub struct Guest { ram: u64, ctx: u64, sync_ctx: u64, pipe: u64, sync: u64, area: u64 }
+
+/// Typed addresses of the callbacks below, as a VMM would declare its own.
+pub shareable extern service GuestFns {
+    @c_symbol("gfx_guest_host_ptr")
+    fn host_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("gfx_guest_set_irq")
+    fn set_irq() -> std.ffi.CFn<fn(u64, u32) -> ()>
+    @c_symbol("gfx_guest_map")
+    fn map() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("gfx_guest_unmap")
+    fn unmap() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+@c_fn("gfx_guest_host_ptr")
+pub fn gfx_guest_host_ptr(ctx: u64, gpa: u64, len: u64) -> u64 {
+    if gpa < RAM_BASE || len > RAM_SIZE || gpa - RAM_BASE > RAM_SIZE - len { return 0 }
+    provide { std.Unsafe } { r64(ctx + X_RAM) + (gpa - RAM_BASE) }
+}
+
+@c_fn("gfx_guest_set_irq")
+pub fn gfx_guest_set_irq(ctx: u64, level: u32) {
+    provide { std.Unsafe } { w64(ctx + X_IRQ, level.to_u64()) }
+}
+
+@c_fn("gfx_guest_map")
+pub fn gfx_guest_map(ctx: u64, gpa: u64, hva: u64, size: u64) {
+    provide { std.Unsafe } {
+        w64(ctx + X_MAP_GPA, gpa)
+        w64(ctx + X_MAP_HVA, hva)
+        w64(ctx + X_MAP_SIZE, size)
+        w64(ctx + X_MAPS, r64(ctx + X_MAPS) + 1)
+    }
+}
+
+@c_fn("gfx_guest_unmap")
+pub fn gfx_guest_unmap(ctx: u64, _gpa: u64, _size: u64) {
+    provide { std.Unsafe } { w64(ctx + X_MAPS, r64(ctx + X_MAPS) - 1) }
+}
+
+/// Creates RAM and the three devices, then probes them as the drivers do.
+pub fn guest_boot() -> Guest needs { std.Unsafe, Os, Vmm, Gfx, GuestFns } {
+    let ram = pages(RAM_SIZE)
+    let ctx = pages(16384)
+    let sync_ctx = pages(16384)
+    w64(ctx + X_RAM, ram)
+    w64(sync_ctx + X_RAM, ram)
+    let g = Guest {
+        ram
+        ctx
+        sync_ctx
+        pipe: pipe_new(GuestFns.host_ptr(), GuestFns.set_irq(), ctx)
+        sync: sync_new(GuestFns.host_ptr(), GuestFns.set_irq(), sync_ctx)
+        area: as_new(AREA_SIZE)
+    }
+    as_set_base(g.area, AREA_BASE)
+    pipe_mmio_write(g.pipe, 0x24, 4, 4)
+    assert pipe_mmio_read(g.pipe, 0x24, 4) == 2
+    pipe_mmio_write(g.pipe, 0x04, 4, SIGNALLED >> 32)
+    pipe_mmio_write(g.pipe, 0x08, 4, SIGNALLED)
+    pipe_mmio_write(g.pipe, 0x0c, 4, 64)
+    pipe_mmio_write(g.pipe, 0x14, 4, OPEN_PARAMS >> 32)
+    pipe_mmio_write(g.pipe, 0x18, 4, OPEN_PARAMS)
+    sync_mmio_write(g.sync, 0x08, 4, SYNC_BATCH)
+    sync_mmio_write(g.sync, 0x0c, 4, SYNC_BATCH >> 32)
+    sync_mmio_write(g.sync, 0x10, 4, SYNC_GUEST)
+    sync_mmio_write(g.sync, 0x14, 4, SYNC_GUEST >> 32)
+    sync_mmio_write(g.sync, 0x18, 4, 0)
+    g
+}
+
+/// Host address of a guest address.
+pub fn at(g: Guest, gpa: u64) -> u64 { g.ram + (gpa - RAM_BASE) }
+
+pub fn pipe_irq_level(g: Guest) -> u64 needs { std.Unsafe } { r64(g.ctx + X_IRQ) }
+pub fn sync_irq_level(g: Guest) -> u64 needs { std.Unsafe } { r64(g.sync_ctx + X_IRQ) }
+pub fn live_maps(g: Guest) -> u64 needs { std.Unsafe } { r64(g.ctx + X_MAPS) }
+/// (guest address, host address, size) of the last mapping.
+pub fn last_map(g: Guest) -> (u64, u64, u64) needs { std.Unsafe } {
+    (r64(g.ctx + X_MAP_GPA), r64(g.ctx + X_MAP_HVA), r64(g.ctx + X_MAP_SIZE))
+}
+
+/// Runs one command on a pipe and returns its status.
+pub fn guest_command_on(g: Guest, id: u64, cmd: u64) -> i32 needs { std.Unsafe, Os, Vmm, Gfx } {
+    let c = at(g, COMMANDS + id * 0x1000)
+    w32(c, cmd)
+    w32(c + 4, id)
+    w32(c + 8, 0xffffffff)
+    pipe_mmio_write(g.pipe, 0, 4, id)
+    std.ffi.Ptr.from_raw<i32>(c + 8).read()
+}
+
+/// Opens pipe `id` and connects it to `service`; returns the connect result.
+pub fn guest_open(g: Guest, id: u64, service: str) -> i32 needs { std.Unsafe, Os, Vmm, Gfx } {
+    w64(at(g, OPEN_PARAMS), COMMANDS + id * 0x1000)
+    w32(at(g, OPEN_PARAMS + 8), RW_PAGES)
+    let opened = guest_command_on(g, id, 1)
+    if opened != 0i32 { return opened }
+    for i in 0..service.len() { w8(at(g, DATA + i), service.byte(i).to_u64()) }
+    w8(at(g, DATA + service.len()), 0)
+    guest_transfer(g, id, 4, DATA, service.len() + 1)
+}
+
+/// One READ (6) or WRITE (4), split at 4 KiB pages as the driver does. Returns bytes or an error.
+pub fn guest_transfer(g: Guest, id: u64, cmd: u64, gpa: u64, len: u64) -> i32
+needs { std.Unsafe, Os, Vmm, Gfx } {
+    let c = at(g, COMMANDS + id * 0x1000)
+    let n: u64 = 0
+    let done: u64 = 0
+    while done < len && n < RW_PAGES {
+        let p = gpa + done
+        let room = 0x1000 - (p & 0xfff)
+        let part = if len - done < room { len - done } else { room }
+        w64(c + 24 + n * 8, p)
+        w32(c + 24 + RW_PAGES * 8 + n * 4, part)
+        done = done + part
+        n = n + 1
+    }
+    w32(c + 16, n)
+    let status = guest_command_on(g, id, cmd)
+    if status > 0i32 { r32(c + 20).to_i32() } else { status }
+}
+
+/// Transfers all of `len`, sleeping on the interrupt when the pipe is not ready. False on error.
+pub fn guest_transfer_all(g: Guest, id: u64, cmd: u64, gpa: u64, len: u64) -> bool
+needs { std.Unsafe, Os, Vmm, Gfx } {
+    let done: u64 = 0
+    while done < len {
+        let n = guest_transfer(g, id, cmd, gpa + done, len - done)
+        if n > 0i32 { done = done + n.to_u64() }
+        else if n != -2i32 { return false }
+        else {
+            // WAKE_ON_WRITE is 5 and WAKE_ON_READ 7, each one past its transfer command.
+            if guest_command_on(g, id, cmd + 1) != 0i32 { return false }
+            if !guest_wait(g, id) { return false }
+        }
+    }
+    true
+}
+
+/// Waits up to 10 s for the pipe interrupt, then services it. False if `id` closed or timed out.
+priv fn guest_wait(g: Guest, id: u64) -> bool needs { std.Unsafe, Os, Vmm, Gfx } {
+    for _ in 0..100000u64 {
+        if pipe_irq_level(g) != 0 {
+            let n = pipe_mmio_read(g.pipe, 0x30, 4)
+            for i in 0..n {
+                let e = at(g, SIGNALLED + i * 8)
+                if r32(e) == id { return r32(e + 4) & 1 == 0 }
+            }
+        }
+        let _ = Os.usleep(100)
+    }
+    false
+}
+
+/// Pops the next host sync command: (timeline, command, argument).
+pub fn guest_sync_next(g: Guest) -> (u64, u64, u64) needs { std.Unsafe, Os, Vmm } {
+    let _ = sync_mmio_read(g.sync, 0, 4)
+    let b = at(g, SYNC_BATCH)
+    (r64(b), r32(b + 16), r32(b + 20))
+}
+
+/// Asks the host to increment `timeline` once fence `glsync` signals.
+pub fn guest_trigger_wait(g: Guest, glsync: u64, thread: u64, timeline: u64)
+needs { std.Unsafe, Os, Vmm, Gfx } {
+    let c = at(g, SYNC_GUEST)
+    w64(c, 5)
+    w64(c + 8, glsync)
+    w64(c + 16, thread)
+    w64(c + 24, timeline)
+    sync_mmio_write(g.sync, 0x04, 4, 0)
+}
+
+/// Reserves address-space memory; returns (status, offset, size).
+pub fn guest_as_alloc(g: Guest, size: u64) -> (u64, u64, u64) needs { std.Unsafe, Os, Gfx } {
+    as_mmio_write(g.area, 12, 4, size & 0xffffffff)
+    as_mmio_write(g.area, 16, 4, size >> 32)
+    as_mmio_write(g.area, 0, 4, 1)
+    (
+        as_mmio_read(g.area, 4, 4),
+        as_mmio_read(g.area, 20, 4) | (as_mmio_read(g.area, 24, 4) << 32),
+        as_mmio_read(g.area, 12, 4) | (as_mmio_read(g.area, 16, 4) << 32)
+    )
+}
+
+pub fn guest_as_free(g: Guest, offset: u64) -> u64 needs { std.Unsafe, Os, Gfx } {
+    as_mmio_write(g.area, 20, 4, offset & 0xffffffff)
+    as_mmio_write(g.area, 24, 4, offset >> 32)
+    as_mmio_write(g.area, 44, 4, AREA_BASE & 0xffffffff)
+    as_mmio_write(g.area, 48, 4, AREA_BASE >> 32)
+    as_mmio_write(g.area, 0, 4, 2)
+    as_mmio_read(g.area, 4, 4)
+}
+
+/// Opens an address-space handle whose ping page is `PING_INFO`.
+pub fn guest_as_open(g: Guest) -> u64 needs { std.Unsafe, Os, Gfx } {
+    as_mmio_write(g.area, 0, 4, 3)
+    let h = as_mmio_read(g.area, 40, 4)
+    as_mmio_write(g.area, 32, 4, PING_INFO & 0xffffffff)
+    as_mmio_write(g.area, 36, 4, PING_INFO >> 32)
+    as_mmio_write(g.area, 0, 4, 5)
+    h
+}
+
+/// Pings the host with `metadata`; returns the metadata it leaves behind.
+pub fn guest_as_ping(g: Guest, handle: u64, phys: u64, size: u64, metadata: u64) -> u64
+needs { std.Unsafe, Os, Gfx } {
+    let p = at(g, PING_INFO)
+    w64(p, phys)
+    w64(p + 8, size)
+    w64(p + 16, metadata)
+    as_mmio_write(g.area, 28, 4, handle)
+    r64(p + 16)
+}

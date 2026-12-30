@@ -1,0 +1,25 @@
+namespace vmm
+
+test "guest addresses outside RAM never map" {
+    provide { std.Unsafe, Os } {
+        let m = Os.mmap(0, STATE_SIZE, 3, 0x1002, -1, 0)
+        w64(m + M_RAM, 0x1000)
+        w64(m + M_RAM_SIZE, 0x100000)
+        assert host_of(m, RAM, 16) == 0x1000
+        assert host_of(m, RAM - 1, 1) == 0
+        assert host_of(m, RAM + 0xfffff, 2) == 0
+        assert host_of(m, 0xffffffffffffffff, 2) == 0
+        assert host_of(m, RAM, 0xffffffffffffffff) == 0
+    }
+}
+
+test "device tree header describes its blocks" {
+    let f = Fdt.new()
+    f.begin("")
+    f.text("a", "b")
+    f.end()
+    let d = f.finish()
+    let v = d.view_of()
+    assert v[0] == 0xd0u8 && v[1] == 0x0du8
+    assert (v[6].to_u64() << 8) + v[7].to_u64() == d.len()
+}

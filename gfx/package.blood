@@ -1,0 +1,27 @@
+Package {
+    name: "gfx"
+    entry: "gfx.main"
+    ffi: Ffi {
+        symbols: [
+            "gfx_*"
+            "@indirect"
+            "mmap"
+            "munmap"
+            "memcpy"
+            "memmove"
+            "write"
+            "open"
+            "close"
+            "usleep"
+            "_exit"
+            "os_unfair_lock_lock"
+            "os_unfair_lock_unlock"
+        ]
+        macos: Link {
+            c_sources: ["gfx_shim.cc"]
+            include_dirs: ["third_party/gfxstream"]
+            c_flags: ["-std=c++20", "-O2"]
+            libs: ["c++"]
+        }
+    }
+}

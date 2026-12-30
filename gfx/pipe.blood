@@ -1,0 +1,404 @@
+/// goldfish_pipe v2: the guest's byte channel to host services (`google,android-pipe`).
+///
+/// Services: `opengles` (a renderer channel), `GLProcessPipe` (per-process cleanup) and
+/// `refcount` (colour-buffer lifetime), and the text services in `services.blood`. Other names are
+/// refused and logged.
+///
+/// Locking: each pipe has a lock held while it runs a command; the device lock guards only the
+/// signalled list and IRQ level. Renderer threads take just the device lock, because they hold
+/// the channel's own lock when they report an event.
+namespace gfx
+
+const P_LOCK: u64 = 0
+const P_HOST_PTR: u64 = 8
+const P_SET_IRQ: u64 = 16
+const P_CTX: u64 = 24
+const P_SIG_GPA: u64 = 32
+const P_SIG_MAX: u64 = 40
+const P_OPEN_GPA: u64 = 48
+/// Signalled pipes as a singly linked list of slot addresses.
+const P_HEAD: u64 = 56
+const P_TAIL: u64 = 64
+const P_NEXT_PUID: u64 = 72
+/// One past the highest id ever opened.
+const P_USED: u64 = 80
+const P_SLOTS: u64 = 0x4000
+
+/// The guest driver always takes the lowest free id, so ids stay small.
+const MAX_PIPES: u64 = 4096
+const SLOT_SIZE: u64 = 0x8000
+const PIPE_BYTES: u64 = P_SLOTS + MAX_PIPES * SLOT_SIZE
+
+const S_LOCK: u64 = 0
+const S_KIND: u64 = 8
+const S_ID: u64 = 16
+const S_DEV: u64 = 24
+const S_CMD: u64 = 32
+const S_RW_MAX: u64 = 40
+/// Renderer channel, process id or colour-buffer handle, by kind.
+const S_DATA: u64 = 48
+const S_READY: u64 = 56
+/// Wake flags to report; guarded by the device lock, as are the next two.
+const S_WAKE: u64 = 64
+const S_NEXT: u64 = 72
+const S_QUEUED: u64 = 80
+const S_CLOSED: u64 = 88
+const S_NAME_LEN: u64 = 96
+const S_NAME: u64 = 0x100
+const S_IOV: u64 = 0x200
+/// A text service's own record.
+const S_SERVICE: u64 = 0x4000
+
+const NAME_MAX: u64 = 256
+/// Bounds the scatter list; the Linux driver uses 336.
+const RW_MAX: u64 = 900
+
+const K_FREE: u64 = 0
+const K_CONNECT: u64 = 1
+const K_OPENGLES: u64 = 2
+const K_PROCESS: u64 = 3
+const K_REFCOUNT: u64 = 4
+const K_SERVICE: u64 = 5
+
+const INVAL: i32 = -1
+const AGAIN: i32 = -2
+const NOMEM: i32 = -3
+const IO: i32 = -4
+
+const WAKE_CLOSED: u64 = 1
+
+/// Creates the device. `set_irq` may be called from renderer threads.
+pub fn pipe_new(host_ptr: std.ffi.CFn<fn(u64, u64, u64) -> u64>, set_irq: std.ffi.CFn<fn(u64, u32) -> ()>, ctx: u64) -> u64 needs { std.Unsafe, Os } {
+    let d = pages(PIPE_BYTES)
+    w64(d + P_HOST_PTR, host_ptr.raw())
+    w64(d + P_SET_IRQ, set_irq.raw())
+    w64(d + P_CTX, ctx)
+    d
+}
+
+pub fn pipe_mmio_read(d: u64, off: u64, _size: u64) -> u64 needs { std.Unsafe, Os, Vmm, Gfx } {
+    if off == 0x24 {
+        // Reading the version is how a booting driver resets the device.
+        pipe_reset(d)
+        2
+    }
+    else if off == 0x30 { take_signalled(d) }
+    else { 0 }
+}
+
+pub fn pipe_mmio_write(d: u64, off: u64, _size: u64, value: u64) needs { std.Unsafe, Os, Vmm, Gfx } {
+    if off == 0 { run_command(d, value & 0xffffffff) }
+    else if off == 0x04 { put_hi(d + P_SIG_GPA, value) }
+    else if off == 0x08 { put_lo(d + P_SIG_GPA, value) }
+    else if off == 0x0c { w64(d + P_SIG_MAX, value & 0xffffffff) }
+    else if off == 0x14 { put_hi(d + P_OPEN_GPA, value) }
+    else if off == 0x18 { put_lo(d + P_OPEN_GPA, value) }
+}
+
+/// Closes every pipe, as at guest reboot.
+pub fn pipe_reset(d: u64) needs { std.Unsafe, Os, Vmm, Gfx } {
+    for i in 0..r64(d + P_USED) {
+        let s = slot_at(d, i)
+        if r64(s + S_KIND) != K_FREE {
+            Os.lock(s + S_LOCK)
+            close_slot(d, s)
+            Os.unlock(s + S_LOCK)
+        }
+    }
+    Os.lock(d + P_LOCK)
+    pipe_irq(d, 0)
+    Os.unlock(d + P_LOCK)
+}
+
+/// Reports wake `flags` (CLOSED=1, READ=2, WRITE=4) for a pipe. Callable from any thread.
+pub fn pipe_wake(s: u64, flags: u64) needs { std.Unsafe, Os, Vmm } {
+    let d = r64(s + S_DEV)
+    Os.lock(d + P_LOCK)
+    if flags & WAKE_CLOSED != 0 { w64(s + S_CLOSED, 1) }
+    w64(s + S_WAKE, r64(s + S_WAKE) | flags)
+    if r64(s + S_QUEUED) == 0 {
+        w64(s + S_QUEUED, 1)
+        w64(s + S_NEXT, 0)
+        let tail = r64(d + P_TAIL)
+        if tail == 0 { w64(d + P_HEAD, s) } else { w64(tail + S_NEXT, s) }
+        w64(d + P_TAIL, s)
+    }
+    pipe_irq(d, 1)
+    Os.unlock(d + P_LOCK)
+}
+
+@inline
+priv fn slot_at(d: u64, id: u64) -> u64 { d + P_SLOTS + id * SLOT_SIZE }
+
+priv fn pipe_irq(d: u64, level: u32) needs { std.Unsafe, Vmm } {
+    Vmm.set_irq(r64(d + P_SET_IRQ), r64(d + P_CTX), level)
+}
+
+priv fn host(d: u64, gpa: u64, len: u64) -> u64 needs { std.Unsafe, Vmm } {
+    Vmm.host_ptr(r64(d + P_HOST_PTR), r64(d + P_CTX), gpa, len)
+}
+
+/// Moves signalled pipes into the guest's buffer. The IRQ stays up while any remain.
+priv fn take_signalled(d: u64) -> u64 needs { std.Unsafe, Os, Vmm } {
+    let max = r64(d + P_SIG_MAX)
+    let out = if max == 0 { 0 } else { host(d, r64(d + P_SIG_GPA), max * 8) }
+    let n: u64 = 0
+    Os.lock(d + P_LOCK)
+    while out != 0 && n < max && r64(d + P_HEAD) != 0 {
+        let s = r64(d + P_HEAD)
+        w64(d + P_HEAD, r64(s + S_NEXT))
+        w32(out + n * 8, r64(s + S_ID))
+        w32(out + n * 8 + 4, r64(s + S_WAKE))
+        w64(s + S_WAKE, 0)
+        w64(s + S_QUEUED, 0)
+        n = n + 1
+    }
+    if r64(d + P_HEAD) == 0 {
+        w64(d + P_TAIL, 0)
+        pipe_irq(d, 0)
+    }
+    Os.unlock(d + P_LOCK)
+    n
+}
+
+/// Removes a pipe from the signalled list; the caller holds the device lock.
+priv fn unqueue(d: u64, s: u64) needs { std.Unsafe } {
+    if r64(s + S_QUEUED) == 0 { return }
+    let prev: u64 = 0
+    let at = r64(d + P_HEAD)
+    while at != s && at != 0 {
+        prev = at
+        at = r64(at + S_NEXT)
+    }
+    let next = r64(s + S_NEXT)
+    if prev == 0 { w64(d + P_HEAD, next) } else { w64(prev + S_NEXT, next) }
+    if r64(d + P_TAIL) == s { w64(d + P_TAIL, prev) }
+    w64(s + S_QUEUED, 0)
+}
+
+/// Command page: s32 cmd, id, status, reserved; u32 buffers_count; s32 consumed_size;
+/// u64 ptrs[rw_max]; u32 sizes[rw_max].
+priv fn run_command(d: u64, id: u64) needs { std.Unsafe, Os, Vmm, Gfx } {
+    if id >= MAX_PIPES { refuse(d); return }
+    let s = slot_at(d, id)
+    Os.lock(s + S_LOCK)
+    if r64(s + S_KIND) == K_FREE { open_slot(d, s, id) }
+    else {
+        let c = r64(s + S_CMD)
+        let cmd = r32(c)
+        let status = if r32(c + 4) != id { INVAL }
+            else if cmd == 2 { 0i32 }
+            else if r64(s + S_CLOSED) != 0 { IO }
+            else if cmd == 3 { poll(s).to_i32() }
+            else if cmd == 4 || cmd == 6 { transfer(d, s, c, cmd == 4) }
+            else if cmd == 5 { wake_on(s, 4) }
+            else if cmd == 7 { wake_on(s, 2) }
+            else { INVAL }
+        if cmd == 2 && status == 0i32 { close_slot(d, s) }
+        set_status(c, status)
+    }
+    Os.unlock(s + S_LOCK)
+}
+
+priv fn set_status(c: u64, status: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(c + 8).write(status)
+}
+
+/// Finds the command page named by the guest's open parameters: u64 page, u32 rw_max.
+priv fn open_params(d: u64, mut rw_max: u64) -> u64 needs { std.Unsafe, Vmm } {
+    let p = host(d, r64(d + P_OPEN_GPA), 12)
+    if p == 0 { return 0 }
+    rw_max = r32(p + 8)
+    if rw_max > RW_MAX { return 0 }
+    host(d, r64(p), 24 + rw_max * 12)
+}
+
+/// Answers an open whose id is out of range.
+priv fn refuse(d: u64) needs { std.Unsafe, Vmm } {
+    let rw_max: u64 = 0
+    let c = open_params(d, mut rw_max)
+    if c != 0 && r32(c) == 1 { set_status(c, NOMEM) }
+}
+
+priv fn open_slot(d: u64, s: u64, id: u64) needs { std.Unsafe, Os, Vmm } {
+    let rw_max: u64 = 0
+    let c = open_params(d, mut rw_max)
+    if c == 0 { return }
+    // Closing an unknown pipe succeeds: the device may have been reset under the driver.
+    if r32(c) != 1 || r32(c + 4) != id {
+        set_status(c, if r32(c) == 2 { 0i32 } else { INVAL })
+        return
+    }
+    w64(s + S_ID, id)
+    w64(s + S_DEV, d)
+    w64(s + S_CMD, c)
+    w64(s + S_RW_MAX, rw_max)
+    w64(s + S_DATA, 0)
+    w64(s + S_READY, 0)
+    w64(s + S_WAKE, 0)
+    w64(s + S_CLOSED, 0)
+    w64(s + S_NAME_LEN, 0)
+    w64(s + S_KIND, K_CONNECT)
+    Os.lock(d + P_LOCK)
+    if id >= r64(d + P_USED) { w64(d + P_USED, id + 1) }
+    Os.unlock(d + P_LOCK)
+    set_status(c, 0i32)
+}
+
+priv fn close_slot(d: u64, s: u64) needs { std.Unsafe, Os, Gfx } {
+    let kind = r64(s + S_KIND)
+    let data = r64(s + S_DATA)
+    // After this no renderer thread reports events for the slot.
+    if kind == K_OPENGLES { Gfx.channel_close(data) }
+    Os.lock(d + P_LOCK)
+    unqueue(d, s)
+    Os.unlock(d + P_LOCK)
+    w64(s + S_KIND, K_FREE)
+    if kind == K_PROCESS { Gfx.process_destroy(data) }
+    if kind == K_REFCOUNT && data != 0 { Gfx.color_buffer_last_ref(data.to_u32()) }
+}
+
+priv fn poll(s: u64) -> u64 needs { std.Unsafe, Gfx } {
+    let kind = r64(s + S_KIND)
+    if kind == K_OPENGLES { Gfx.channel_poll(r64(s + S_DATA)).to_u64() }
+    else if kind == K_PROCESS { 3 }
+    else if kind == K_SERVICE { if service_ready(s + S_SERVICE) > 0 { 3 } else { 2 } }
+    else { 2 }
+}
+
+/// Asks for one wake: 2 = readable, 4 = writable.
+priv fn wake_on(s: u64, flags: u64) -> i32 needs { std.Unsafe, Os, Vmm, Gfx } {
+    let ready = if r64(s + S_KIND) == K_OPENGLES {
+        Gfx.channel_wake_on(r64(s + S_DATA), flags.to_u32()).to_u64()
+    } else { (poll(s) << 1) & flags }
+    if ready != 0 { pipe_wake(s, ready) }
+    0i32
+}
+
+priv fn transfer(d: u64, s: u64, c: u64, to_host: bool) -> i32 needs { std.Unsafe, Os, Vmm, Gfx } {
+    w32(c + 20, 0)
+    let rw_max = r64(s + S_RW_MAX)
+    let count = r32(c + 16)
+    if count == 0 || count > rw_max { return INVAL }
+    let iov = s + S_IOV
+    for i in 0..count {
+        let len = r32(c + 24 + rw_max * 8 + i * 4)
+        let p = if len == 0 { 0 } else { host(d, r64(c + 24 + i * 8), len) }
+        if p == 0 { return INVAL }
+        w64(iov + i * 16, p)
+        w64(iov + i * 16 + 8, len)
+    }
+    let n = if to_host { send(d, s, iov, count) } else { recv(s, iov, count) }
+    if n > 0i32 { w32(c + 20, n.to_u64()) }
+    n
+}
+
+priv fn send(d: u64, s: u64, iov: u64, count: u64) -> i32 needs { std.Unsafe, Os, Vmm, Gfx } {
+    let kind = r64(s + S_KIND)
+    if kind == K_OPENGLES { return Gfx.channel_send(r64(s + S_DATA), iov, count.to_u32()) }
+    if kind == K_CONNECT { return connect(d, s, iov, count) }
+    if kind == K_SERVICE {
+        let total: u64 = 0
+        for i in 0..count {
+            let _ = service_write(s + S_SERVICE, r64(iov + i * 16), r64(iov + i * 16 + 8))
+            total = total + r64(iov + i * 16 + 8)
+        }
+        if service_ready(s + S_SERVICE) > 0 { pipe_wake(s, 2) }
+        return total.to_i32()
+    }
+    let first = r64(iov)
+    let len = r64(iov + 8)
+    if len < 4 { return INVAL }
+    if kind == K_PROCESS {
+        // The guest confirms with 100 before asking for its process id.
+        if r32(first) != 100 { return INVAL }
+        w64(s + S_READY, 1)
+    } else { w64(s + S_DATA, r32(first)) }
+    4i32
+}
+
+priv fn recv(s: u64, iov: u64, count: u64) -> i32 needs { std.Unsafe, Gfx } {
+    let kind = r64(s + S_KIND)
+    if kind == K_OPENGLES { return Gfx.channel_recv(r64(s + S_DATA), iov, count.to_u32()) }
+    if kind == K_SERVICE {
+        let total: u64 = 0
+        for i in 0..count { total = total + service_read(s + S_SERVICE, r64(iov + i * 16), r64(iov + i * 16 + 8)) }
+        return if total == 0 { AGAIN } else { total.to_i32() }
+    }
+    if kind != K_PROCESS { return IO }
+    if r64(iov + 8) < 8 { return INVAL }
+    if r64(s + S_READY) == 0 { return 0i32 }
+    w64(s + S_READY, 0)
+    w64(r64(iov), r64(s + S_DATA))
+    8i32
+}
+
+/// Collects `pipe:<service>[:<args>]\0` and turns the pipe into that service. Only the bytes
+/// through the NUL are consumed.
+priv fn connect(d: u64, s: u64, iov: u64, count: u64) -> i32 needs { std.Unsafe, Os, Gfx } {
+    let used: u64 = 0
+    for i in 0..count {
+        let p = r64(iov + i * 16)
+        for j in 0..r64(iov + i * 16 + 8) {
+            let b = std.ffi.Ptr.from_raw<u8>(p + j).read().to_u64()
+            let n = r64(s + S_NAME_LEN)
+            if n >= NAME_MAX { return INVAL }
+            w8(s + S_NAME + n, b)
+            w64(s + S_NAME_LEN, n + 1)
+            used = used + 1
+            if b == 0 { return if attach(d, s) { used.to_i32() } else { INVAL } }
+        }
+    }
+    used.to_i32()
+}
+
+priv fn attach(d: u64, s: u64) -> bool needs { std.Unsafe, Os, Gfx } {
+    if named(s, "pipe:opengles") {
+        let ch = Gfx.channel_open(s)
+        if ch == 0 { return false }
+        w64(s + S_DATA, ch)
+        w64(s + S_KIND, K_OPENGLES)
+        true
+    } else if named(s, "pipe:GLProcessPipe") {
+        Os.lock(d + P_LOCK)
+        let puid = r64(d + P_NEXT_PUID) + 1
+        w64(d + P_NEXT_PUID, puid)
+        Os.unlock(d + P_LOCK)
+        Gfx.process_create(puid)
+        w64(s + S_DATA, puid)
+        w64(s + S_KIND, K_PROCESS)
+        true
+    } else if named(s, "pipe:refcount") {
+        w64(s + S_KIND, K_REFCOUNT)
+        true
+    } else if service_kind(name_of(s)) != 0 {
+        service_open(s + S_SERVICE, service_kind(name_of(s)))
+        w64(s + S_KIND, K_SERVICE)
+        true
+    } else {
+        // Reuses the NUL as the newline; the name is not needed again.
+        let n = r64(s + S_NAME_LEN)
+        w8(s + S_NAME + n - 1, 10)
+        let _ = Os.write(2, s + S_NAME, n)
+        w64(s + S_NAME_LEN, 0)
+        false
+    }
+}
+
+/// Whether the collected name is `want`, optionally followed by `:args`.
+priv fn named(s: u64, want: str) -> bool needs { std.Unsafe } {
+    let n = want.len()
+    if r64(s + S_NAME_LEN) <= n { return false }
+    for i in 0..n {
+        if std.ffi.Ptr.from_raw<u8>(s + S_NAME + i).read() != want.byte(i) { return false }
+    }
+    let end = std.ffi.Ptr.from_raw<u8>(s + S_NAME + n).read()
+    end == 0u8 || end == 58u8
+}
+
+/// The collected name without its NUL.
+priv fn name_of(s: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..r64(s + S_NAME_LEN) - 1 { b.push_byte(r8(s + S_NAME + i).to_u8()) }
+    b.to_str() ?? ""
+}

@@ -4,6 +4,7 @@ namespace vmm
 pub shareable extern service Hv {
     fn vm_create(config: u64) -> i32 = "hv_vm_create"
     fn vm_map(addr: u64, ipa: u64, size: u64, flags: u64) -> i32 = "hv_vm_map"
+    fn vm_unmap(ipa: u64, size: u64) -> i32 = "hv_vm_unmap"
     fn vcpu_create(mut vcpu: u64, mut exit: u64, config: u64) -> i32 = "hv_vcpu_create"
     fn set_reg(vcpu: u64, reg: u32, value: u64) -> i32 = "hv_vcpu_set_reg"
     fn get_reg(vcpu: u64, reg: u32, mut value: u64) -> i32 = "hv_vcpu_get_reg"

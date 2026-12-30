@@ -1,0 +1,115 @@
+/// Google's gfxstream host renderer, reached through `gfx_shim.cc`, and the hub that connects it
+/// to the three devices.
+namespace gfx
+
+pub shareable extern service Gfx {
+    fn error() -> u64 = "gfx_error"
+    fn start(
+        hub: u64
+        emulator_dir: std.ffi.CStr
+        width: i32
+        height: i32
+        api_level: i32
+        log_level: i32
+        features: std.ffi.CStr
+    ) -> i32 = "gfx_start"
+    fn stop() = "gfx_stop"
+    fn channel_open(pipe: u64) -> u64 = "gfx_channel_open"
+    fn channel_close(ch: u64) = "gfx_channel_close"
+    fn channel_send(ch: u64, iov: u64, count: u32) -> i32 = "gfx_channel_send"
+    fn channel_recv(ch: u64, iov: u64, count: u32) -> i32 = "gfx_channel_recv"
+    fn channel_poll(ch: u64) -> u32 = "gfx_channel_poll"
+    fn channel_wake_on(ch: u64, flags: u32) -> u32 = "gfx_channel_wake_on"
+    fn process_create(puid: u64) = "gfx_process_create"
+    fn process_destroy(puid: u64) = "gfx_process_destroy"
+    fn color_buffer_last_ref(handle: u32) = "gfx_color_buffer_last_ref"
+    fn sync_trigger_wait(glsync: u64, thread: u64, timeline: u64) = "gfx_sync_trigger_wait"
+    fn as_gen_handle() -> u32 = "gfx_as_gen_handle"
+    fn as_destroy_handle(handle: u32) = "gfx_as_destroy_handle"
+    fn as_tell_ping_info(handle: u32, gpa: u64) = "gfx_as_tell_ping_info"
+    fn as_ping(handle: u32) = "gfx_as_ping"
+    fn as_block_freed(gpa: u64) = "gfx_as_block_freed"
+    fn read_frame(out: u64, cap: u64, mut w: u32, mut h: u32, mut needed: u64) -> i32 = "gfx_read_frame"
+    fn has_frame() -> u32 = "gfx_has_frame"
+    fn hardware_strings(out: u64, cap: u64) -> u32 = "gfx_hardware_strings"
+}
+
+/// gfxstream feature strings matching what the stock emulator enables for this guest. GlDma is
+/// left out: it needs the pipe's own DMA commands, which the address-space device replaces.
+pub fn stock_features() -> std.ffi.CStr {
+    c"Vulkan:enabled,GlesDynamicVersion:enabled,GlPipeChecksum:enabled,HasSharedSlotsHostMemoryAllocator:enabled,VulkanShaderFloat16Int8:enabled,GlAsyncSwap:enabled,GlDirectMem:enabled,RefCountPipe:enabled,HostComposition:enabled,VulkanNullOptionalStrings:enabled,YuvCache:enabled,VulkanIgnoredHandles:enabled,VulkanQueueSubmitWithCommands:enabled,HwcMultiConfigs:enabled,VulkanVirtualQueue:enabled,VulkanUseDedicatedAhbMemoryType:enabled,VulkanAstcEmulation:enabled,VulkanEtc2Emulation:enabled"
+}
+
+const H_CTX: u64 = 0
+const H_HOST_PTR: u64 = 8
+const H_MAP: u64 = 16
+const H_UNMAP: u64 = 24
+const H_SYNC: u64 = 32
+const H_AS: u64 = 40
+
+/// Describes the VMM and devices to the renderer; pass the result to `Gfx.start`.
+///
+/// `map`/`unmap` give or remove host memory at a guest-physical range inside BAR1; the VMM should
+/// pass them to `hv_vm_map`/`hv_vm_unmap`. They run on renderer and vCPU threads.
+pub fn connect_renderer(
+    ctx: u64
+    host_ptr: std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    map: std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    unmap: std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    sync_dev: u64
+    as_dev: u64
+) -> u64 needs { std.Unsafe, Os } {
+    let h = pages(4096)
+    w64(h + H_CTX, ctx)
+    w64(h + H_HOST_PTR, host_ptr.raw())
+    w64(h + H_MAP, map.raw())
+    w64(h + H_UNMAP, unmap.raw())
+    w64(h + H_SYNC, sync_dev)
+    w64(h + H_AS, as_dev)
+    h
+}
+
+@c_fn("gfx_on_map")
+pub fn gfx_on_map(h: u64, gpa: u64, hva: u64, size: u64) {
+    provide { std.Unsafe, Vmm } { Vmm.map(r64(h + H_MAP), r64(h + H_CTX), gpa, hva, size) }
+}
+
+@c_fn("gfx_on_unmap")
+pub fn gfx_on_unmap(h: u64, gpa: u64, size: u64) {
+    provide { std.Unsafe, Vmm } { Vmm.unmap(r64(h + H_UNMAP), r64(h + H_CTX), gpa, size) }
+}
+
+/// The renderer does not say how much it will touch; guest RAM is one contiguous mapping.
+@c_fn("gfx_on_host_ptr")
+pub fn gfx_on_host_ptr(h: u64, gpa: u64) -> u64 {
+    provide { std.Unsafe, Vmm } { Vmm.host_ptr(r64(h + H_HOST_PTR), r64(h + H_CTX), gpa, 1) }
+}
+
+@c_fn("gfx_on_sync")
+pub fn gfx_on_sync(h: u64, cmd: u32, timeline: u64, arg: u32) {
+    provide { std.Unsafe, Os, Vmm } {
+        sync_push(r64(h + H_SYNC), cmd.to_u64(), timeline, arg.to_u64())
+    }
+}
+
+@c_fn("gfx_on_wake")
+pub fn gfx_on_wake(pipe: u64, flags: u32) {
+    provide { std.Unsafe, Os, Vmm } { pipe_wake(pipe, flags.to_u64()) }
+}
+
+@c_fn("gfx_on_as_alloc")
+pub fn gfx_on_as_alloc(h: u64, size: u64, fixed: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Os } {
+        let off = as_alloc(r64(h + H_AS), size, fixed)
+        w64(out, off)
+        if off == AS_ANY { -12i32 } else { 0i32 }
+    }
+}
+
+@c_fn("gfx_on_as_free")
+pub fn gfx_on_as_free(h: u64, off: u64) -> i32 {
+    provide { std.Unsafe, Os } { if as_free(r64(h + H_AS), off) { 0i32 } else { -22i32 } }
+}
+
+@c_fn("gfx_on_as_start")
+pub fn gfx_on_as_start(h: u64) -> u64 { provide { std.Unsafe } { as_base(r64(h + H_AS)) } }
