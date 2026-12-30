@@ -3,10 +3,10 @@
 namespace vmm
 
 /// Per-CPU register area inside the state block, 0x800 bytes each.
-const M_REGS: u64 = 0x8000
+pub const M_REGS: u64 = 0x8000
 const R_SIMD: u64 = 0x200
-const R_SYS: u64 = 0x400
-const R_ICC: u64 = 0x600
+pub const R_SYS: u64 = 0x400
+pub const R_ICC: u64 = 0x600
 pub const PAGE: u64 = 16384
 
 const SYS_REGS: [u16; 38] = [
@@ -63,15 +63,15 @@ pub fn load_cpu(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap } {
     for i in 0..9u64 { let _ = HvSnap.set_icc(vcpu, ICC_REGS[i], r64(a + R_ICC + 8 * i)) }
 }
 
-/// Stops every CPU at an instruction boundary with its registers saved.
+/// Stops every CPU at an instruction boundary, outside interrupt handlers, with its registers saved.
 pub fn pause(m: u64) needs { std.Unsafe, Hv, Os } {
     w64(m + M_PAUSED, 0)
     w64(m + M_PAUSE, 1)
     Os.barrier()
     let n = r64(m + M_NCPU)
-    let _ = Hv.vcpus_exit(m + M_VCPUS, n.to_u32())
     while r64(m + M_PAUSED) < n {
-        let _ = Os.usleep(20)
+        let _ = Hv.vcpus_exit(m + M_VCPUS, n.to_u32())
+        let _ = Os.usleep(100)
         Os.barrier()
     }
 }
@@ -83,7 +83,14 @@ pub fn resume(m: u64) needs { std.Unsafe, Os } {
 }
 
 /// Called by a CPU thread that sees the pause flag.
+///
+/// A CPU inside an interrupt handler keeps running until it has finished. Its active priority
+/// (ICC_AP1R0) does not survive a restore: the handler's end-of-interrupt would not clear it, and
+/// the CPU would never take another interrupt.
 pub fn park(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, HvSnap, Os } {
+    let active: u64 = 0
+    let _ = HvSnap.get_icc(vcpu, 0xc648, mut active)
+    if active != 0 { return }
     save_cpu(m, cpu, vcpu)
     Os.lock(m + M_LOCK)
     w64(m + M_PAUSED, r64(m + M_PAUSED) + 1)

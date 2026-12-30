@@ -196,7 +196,7 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
 
 priv fn num(w: Vec<str>, i: u64) -> u64 { if i < w.len() { std.num.parse_u64(w[i]) ?? 0 } else { 0 } }
 
-/// Reads line commands from stdin: `save`, `shot FILE`, `stop`, `stats`, `key CODE`, `tap X Y`,
+/// Reads line commands from stdin: `save`, `shot FILE`, `cpus`, `stop`, `stats`, `key CODE`, `tap X Y`,
 /// `swipe X0 Y0 X1 Y1 MS`. Touch coordinates are 0..=32767.
 priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } {
     let b = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
@@ -228,6 +228,17 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os,
             let exits: u64 = 0
             for i in 0..r64(m + M_NCPU) { exits += r64(m + M_CPUS + i * 0x20 + 24) }
             say("bloodsim: exits=$exits")
+        }
+        "cpus" => {
+            pause(m)
+            let now = Os.ticks() - r64(m + M_VTOFF)
+            for i in 0..r64(m + M_NCPU) {
+                let a = m + M_REGS + i * 0x800
+                let due = r64(a + R_SYS + 8 * 33)
+                let left = if due > now { "due in ${(due - now) / 24} us" } else { "${(now - due) / 24} us late" }
+                say("cpu $i: exits=${r64(m + M_CPUS + i * 0x20 + 24)} pc=${r64(a + 8 * 31)} cpsr=${r64(a + 8 * 34)} timer ctl=${r64(a + R_SYS + 8 * 34)} $left, active priority=${r64(a + R_ICC + 32)}")
+            }
+            resume(m)
         }
         "key" => {
             key(m, num(w, 1), true)
