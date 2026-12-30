@@ -373,8 +373,13 @@ int32_t gfx_start(uint64_t hub, const char* emulator_dir, int32_t width, int32_t
         [](uint64_t t) { gfx_on_sync(g_hub, kSyncDestroyTimeline, t, 0); },
         [](gfxstream_sync_trigger_wait_t f) { g_trigger_wait = f; }, []() { return true; });
     g_lib->setGrallocImplementation(GOLDFISH_GRALLOC);
-    // Pipe DMA is replaced by the address-space device; GlDma stays off in the feature list.
-    g_lib->setDmaOps({[](uint64_t) -> void* { return nullptr; }, [](uint64_t) {}});
+    // Screenshots read pixels straight into memory the guest names by physical address:
+    // usually a mapping made by the address-space device, otherwise ordinary RAM.
+    g_lib->setDmaOps({[](uint64_t gpa) -> void* {
+                          void* p = g_as ? g_as->get_host_ptr(gpa) : nullptr;
+                          return p ? p : vm_host_ptr(gpa);
+                      },
+                      [](uint64_t) {}});
     g_lib->setVmOps({vm_map, vm_unmap, vm_unmap, vm_host_ptr, [](uint64_t, const char*) {},
                      [](uint64_t) {}, [](bool) {}, [](uint32_t) {}, []() {}, [](const char*) {}});
 
