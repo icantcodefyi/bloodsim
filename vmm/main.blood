@@ -170,8 +170,13 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     check(Hv.gic_set_redist(cfg, GICR), "gic redistributor")?
     check(Hv.gic_create(cfg), "gic")?
     check(Hv.vm_map(mem, RAM, ram, 7), "hv_vm_map")?
-    start_graphics(m, emulator)?
-    if restore { load_graphics(m, "$dir/snap/gfx.bin")? }
+    let paths = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+    let text = "$emulator\u{0}$dir/snap/gfx.bin"
+    if text.len() >= PAGE { fail Bad { what: "paths are too long" } }
+    for i in 0..text.len() { w8(paths + i, text.byte(i).to_u64()) }
+    w64(m + M_GPATHS, paths)
+    w64(m + M_GREADY, 0)
+    spawn(m | T_GRAPHICS)
     // The guest counter continues from where the snapshot stopped.
     w64(m + M_VTOFF, Os.ticks() - r64(m + M_CNT))
     let n = r64(m + M_NCPU)
@@ -183,8 +188,6 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, emulator:
     if restore {
         let (blob, size) = map_file("$dir/snap/gic.bin", false, 0)?
         check(HvSnap.gic_restore(blob, size), "hv_gic_set_state")?
-        gfx.pipe_refresh(r64(m + M_GPIPE))
-        gfx.sync_refresh(r64(m + M_GSYNC))
     }
     Os.barrier()
     w64(m + M_GO, 1)
@@ -216,6 +219,7 @@ priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } 
 
 priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Gfx } {
     let w = text.split(" ")
+    if w[0] == "save" || w[0] == "shot" { await_graphics(m) }
     match w[0] {
         "save" => {
             let t = Os.ticks()
@@ -265,6 +269,7 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os,
 }
 
 const T_VSOCK: u64 = 100
+const T_GRAPHICS: u64 = 101
 
 priv shareable extern service Threads {
     @c_symbol("bloodsim_thread")
@@ -275,10 +280,12 @@ priv shareable extern service Threads {
 /// Thread entry. The state block is page aligned, so the low bits of `arg` name the job.
 @c_fn("bloodsim_thread")
 pub fn bloodsim_thread(arg: u64) -> u64 {
-    provide { std.Unsafe, Hv, HvSnap, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
+    provide { std.Unsafe, Hv, HvSnap, Os, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } {
         let m = arg & ~0xfffu64
         let job = arg & 0xfff
-        if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) } else { vcpu_main(m, job) }
+        if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) }
+        else if job == T_GRAPHICS { graphics_main(m) }
+        else { vcpu_main(m, job) }
     }
     0
 }
@@ -299,6 +306,9 @@ pub fn main() -> u8 {
         let a = std.os.args()
         if a.len() < 1 { say("usage: bloodsim VM_DIR [ADB_PORT] [restore]"); return 2 }
         let port = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 5601 } else { 5601 }
+        provide { std.mem.Arena } {
+            try { gfx.Gfx.exec_preloaded(std.ffi.CStr.from_str(emulator_dir())?) } catch { _ => {} }
+        }
         try { start(a[0], port, 4, 0x100000000, a.len() > 2 && a[2] == "restore", emulator_dir())? } catch {
             Bad { what } => { say("bloodsim: $what"); return 1 }
             _ => { say("bloodsim: cannot read the VM directory"); return 1 }

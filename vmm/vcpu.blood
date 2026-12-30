@@ -15,10 +15,10 @@ const BATTERY_REGS: [u32; 14] = [1, 1, 1, 1, 100, 5000000, 250, 3000000, 5000000
 
 priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { return virtio_read(m, (a - VIRTIO) / 0x200, a & 0x1ff, size) }
-    if a >= PIPE && a < PIPE + 0x1000 { return gfx.pipe_mmio_read(r64(m + M_GPIPE), a - PIPE, size) }
-    if a >= SYNC && a < SYNC + 0x1000 { return gfx.sync_mmio_read(r64(m + M_GSYNC), a - SYNC, size) }
+    if a >= PIPE && a < PIPE + 0x1000 { await_graphics(m); return gfx.pipe_mmio_read(r64(m + M_GPIPE), a - PIPE, size) }
+    if a >= SYNC && a < SYNC + 0x1000 { await_graphics(m); return gfx.sync_mmio_read(r64(m + M_GSYNC), a - SYNC, size) }
     let ctl = pci_control(m, a)
-    if ctl >= 0 { return gfx.as_mmio_read(r64(m + M_GAREA), ctl.to_u64(), size) }
+    if ctl >= 0 { await_graphics(m); return gfx.as_mmio_read(r64(m + M_GAREA), ctl.to_u64(), size) }
     if a >= ECAM && a < ECAM + 0x100000 { return pci_read(m, a - ECAM, size) }
     if a >= UART && a < UART + 0x1000 {
         let o = a - UART
@@ -38,12 +38,13 @@ priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os, gfx.
 
 priv fn mmio_write(m: u64, a: u64, v: u64, size: u64) needs { std.Unsafe, Hv, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { virtio_write(m, (a - VIRTIO) / 0x200, a & 0x1ff, v); return }
-    if a >= PIPE && a < PIPE + 0x1000 { gfx.pipe_mmio_write(r64(m + M_GPIPE), a - PIPE, size, v); return }
-    if a >= SYNC && a < SYNC + 0x1000 { gfx.sync_mmio_write(r64(m + M_GSYNC), a - SYNC, size, v); return }
+    if a >= PIPE && a < PIPE + 0x1000 { await_graphics(m); gfx.pipe_mmio_write(r64(m + M_GPIPE), a - PIPE, size, v); return }
+    if a >= SYNC && a < SYNC + 0x1000 { await_graphics(m); gfx.sync_mmio_write(r64(m + M_GSYNC), a - SYNC, size, v); return }
     let ctl = pci_control(m, a)
-    if ctl >= 0 { gfx.as_mmio_write(r64(m + M_GAREA), ctl.to_u64(), size, v); return }
+    if ctl >= 0 { await_graphics(m); gfx.as_mmio_write(r64(m + M_GAREA), ctl.to_u64(), size, v); return }
     if a >= ECAM && a < ECAM + 0x100000 {
         pci_write(m, a - ECAM, v, size)
+        await_graphics(m)
         gfx.as_set_base(r64(m + M_GAREA), area_base(m))
         return
     }
@@ -139,6 +140,11 @@ priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe
             let ec = (esr >> 26) & 0x3f
             if ec == 0x24 {
                 let ipa = r64(exit + 24)
+                // Memory the renderer has yet to map after a restore: wait, then retry.
+                if r64(m + M_GREADY) == 0 && ipa >= PCI_MEM64 {
+                    await_graphics(m)
+                    continue
+                }
                 let size: u64 = 1u64 << ((esr >> 22) & 3)
                 let rt = (esr >> 16) & 31
                 if esr & 0x1000000 == 0 { say("undecodable mmio at $ipa"); Os.exit(1) }

@@ -8,7 +8,9 @@
 // compared slot by slot with emulator 37.3.10. Two methods upstream added later,
 // addressSpaceGraphicsConsumer{WaitForPause,CancelPreSave}, are absent there: do not call them.
 #include <dlfcn.h>
+#include <crt_externs.h>
 #include <errno.h>
+#include <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -279,6 +281,26 @@ struct Channel {
 extern "C" {
 
 const char* gfx_error() { return g_error; }
+
+// Restarts this program once with the renderer's libraries preloaded. Bound at launch they take
+// about 30 ms; opened later, dyld searches every loaded image for their weak symbols, which takes
+// over 300 ms. Returns if already restarted, or if that is not possible: gfx_start works anyway.
+void gfx_exec_preloaded(const char* emulator_dir) {
+    if (getenv("DYLD_INSERT_LIBRARIES")) return;
+    const std::string dir = std::string(emulator_dir) + "/lib64";
+    std::string all;
+    for (const char* name : kLibs) {
+        const std::string path = dir + "/" + name + ".dylib";
+        if (access(path.c_str(), R_OK)) return;
+        all += (all.empty() ? "" : ":") + path;
+    }
+    char self[4096];
+    uint32_t size = sizeof self;
+    if (_NSGetExecutablePath(self, &size)) return;
+    setenv("DYLD_LIBRARY_PATH", dir.c_str(), 1);
+    setenv("DYLD_INSERT_LIBRARIES", all.c_str(), 1);
+    execv(self, *_NSGetArgv());
+}
 
 // `emulator_dir` is the SDK's "emulator" directory; `features` is a comma-separated list of
 // gfxstream feature strings ("Name:enabled"). `hub` comes from connect_renderer. Returns 0, or a negative code with gfx_error() set.

@@ -4,6 +4,7 @@ namespace gfx
 
 pub shareable extern service Gfx {
     fn error() -> u64 = "gfx_error"
+    fn exec_preloaded(emulator_dir: std.ffi.CStr) = "gfx_exec_preloaded"
     fn start(
         hub: u64
         emulator_dir: std.ffi.CStr

@@ -10,6 +10,42 @@ pub const SYNC_SPI: u64 = 0x15
 pub const M_GPIPE: u64 = 0x740
 pub const M_GSYNC: u64 = 0x748
 pub const M_GAREA: u64 = 0x750
+/// Set once the renderer runs and any snapshot is loaded.
+pub const M_GREADY: u64 = 0x758
+/// Two NUL-terminated paths for the start-up thread: the emulator directory, then the snapshot.
+pub const M_GPATHS: u64 = 0x760
+
+/// Holds a CPU that touches a graphics device until the renderer is up. The rest of the guest runs
+/// meanwhile, so starting the renderer does not delay boot or restore.
+pub fn await_graphics(m: u64) needs { std.Unsafe, Os } {
+    while r64(m + M_GREADY) == 0 {
+        let _ = Os.usleep(100)
+        Os.barrier()
+    }
+}
+
+/// Runs on its own thread.
+pub fn graphics_main(m: u64) needs { std.Unsafe, Hv, Os, gfx.Os, gfx.Vmm, gfx.Gfx, Callbacks } {
+    let _ = Os.qos(0x21, 0)
+    let t0 = Os.ticks()
+    let emulator = c_text(r64(m + M_GPATHS))
+    try {
+        start_graphics(m, emulator)?
+        if r64(m + M_RESTORED) != 0 {
+            load_graphics(m, c_text(r64(m + M_GPATHS) + emulator.len() + 1))?
+            // The interrupt controller must be restored before lines are driven.
+            while r64(m + M_GO) == 0 {
+                let _ = Os.usleep(20)
+                Os.barrier()
+            }
+            gfx.pipe_refresh(r64(m + M_GPIPE))
+            gfx.sync_refresh(r64(m + M_GSYNC))
+        }
+    } catch { Bad { what } => { say("bloodsim: $what"); Os.exit(1) } }
+    Os.barrier()
+    w64(m + M_GREADY, 1)
+    say("bloodsim: renderer ready after ${(Os.ticks() - t0) / 24000} ms")
+}
 
 pub shareable extern service Callbacks {
     @c_symbol("bloodsim_host_ptr")
