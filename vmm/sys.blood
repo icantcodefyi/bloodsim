@@ -49,6 +49,7 @@ pub shareable extern service Os {
     fn setsockopt(fd: i32, level: i32, opt: i32, val: u64, len: u32) -> i32 = "setsockopt"
     fn exit(code: i32) = "_exit"
     fn time(t: u64) -> i64 = "time"
+    fn readlink(path: std.ffi.CStr, to: u64, n: u64) -> i64 = "readlink"
 }
 
 @inline(always)

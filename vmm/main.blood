@@ -34,6 +34,8 @@ pub const M_PRIMECELL: u64 = 0x600
 pub const M_CONNS: u64 = 0x1000
 /// One 16 KiB text-service record per connection, then a page of scratch.
 pub const M_SERVICES: u64 = 0x40000
+/// The Mac's timezone name, 32 bytes.
+pub const M_ZONE: u64 = 0x780
 /// The radio and its NAT; see net.blood.
 pub const M_NET: u64 = 0x144000
 
@@ -88,9 +90,22 @@ priv fn with_bootconfig(mut rd: std.bytes.Bytes, cfg: str) {
     rd.push_str("#BOOTCONFIG\n")
 }
 
+/// Reads the Mac's timezone from where /etc/localtime points.
+priv fn read_zone(m: u64) needs { std.Unsafe, Os } {
+    provide { std.mem.Arena } {
+        let link = std.ffi.CStr.from_str("/etc/localtime") catch { _ => return }
+        let n = Os.readlink(link, m + 0x800, 256)
+        let path = std.bytes.Bytes.new()
+        for i in 0..n { path.push_byte(r8(m + 0x800 + i.to_u64()).to_u8()) }
+        let parts = (path.to_str() ?? "").split("zoneinfo/")
+        if parts.len() == 2 && parts[1].len() <= 32 { copy_in(m + M_ZONE, parts[1]) }
+    }
+}
+
 /// Loads the kernel, initrd and device tree and describes the devices.
 priv fn cold(m: u64, mem: u64, dir: str, cpus: u64, ram: u64) needs { std.Unsafe, HvSnap, Os, std.sys.Fs } fails { Bad, std.sys.IoError, std.Malformed } {
     copy_in(m + M_SERIAL, "blood")
+    read_zone(m)
     let ids: [u32; 16] = [0x11, 0x10, 0x14, 0, 0x0d, 0xf0, 0x05, 0xb1, 0x31, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1]
     for i in 0..16u64 { w32(m + M_PRIMECELL + 4 * i, ids[i].to_u64()) }
     let _ = map_file("$dir/Image", false, mem + 0x200000)?

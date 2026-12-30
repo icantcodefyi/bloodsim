@@ -1,55 +1,16 @@
 # Driving Google's host GPU renderer from Blood
 
-The dylib route works. `libgfxstream_backend.dylib` from the installed SDK emulator (37.3.10) runs headless inside an ad-hoc-signed Blood process, and the three goldfish devices are plain Blood. No Android guest has used it yet.
+`libgfxstream_backend.dylib` from the installed SDK emulator (37.3.10) runs inside the simulator's own process. The three goldfish devices the guest talks to are plain Blood; a C++ shim starts the renderer and a small Cocoa file shows its window. Device tests run with `blood test`; `tools/gfxsnap_test.py` checks a real guest.
 
-Run it: `gfx/build.sh`, then `out/gfx-demo ~/Library/Android/sdk/emulator [frame.rgba]`. Device tests: `cd gfx && blood test`.
+Rules that hold here:
 
-## What is proven, and how
-
-| Claim | Evidence |
-| --- | --- |
-| Renderer starts headless on Metal, with the stock feature list and Vulkan (KosmicKrisp ICD, "Apple M4 Pro") | demo run |
-| `opengles` pipe through the pipe registers: `rcGetRendererVersion`, `rcGetEGLVersion`, host extension string | demo run |
-| Wakes: `WAKE_ON_READ`, renderer thread, IRQ, `GET_SIGNALLED` | demo run (7 wakes counted in one run) |
-| Posted frame reads back as RGBA, top-down, 1080x2400, 0 wrong pixels | demo run |
-| Host memory reaches the guest: ping, `map` callback, `hv_vm_map`, and a vCPU reads the value | scratch VM, signed with only `com.apple.security.hypervisor` |
-| `GLProcessPipe`, `refcount`, address-space types 0 and 5 | demo run |
-| Fence path: guest command 5, renderer sync thread, `TIMELINE_INC`, IRQ | demo run, with a fence handle the renderer does not know (it signals at once) |
-| Register behaviour, error codes, queue order, allocator | 8 `blood test` tests |
-
-**Read from source only, never run:**
-- the real Linux drivers against these devices
-- guest GL or Vulkan command streams, and mapping Vulkan (Metal) memory into the guest
-- GL over the address-space ring (only its set-up pings ran), and shared slots (type 6)
-- a real GL fence, `WAKE_ON_WRITE` under back-pressure, snapshots, and guest reboot with live channels
-
-## Wiring it into the VMM
-
-Tested in a scratch workspace: `gfx` is a workspace member and the VMM depends on it with
-
-    Dep { name: "gfx", source: .Path { path: "../gfx" }, allow_ffi: true }
-
-plus a `workspace.blood` in the parent folder: `Workspace { members: ["gfx", "vmm"] }`. No `allow_callbacks` is needed for a path dependency. Names are used in full (`gfx.pipe_new`). `main` and the vCPU thread entry must provide `gfx.Os`, `gfx.Vmm` and `gfx.Gfx`.
-
-1. Write four `@c_fn` callbacks and expose their addresses with `@c_symbol` (see `GuestFns` in `guest.blood`):
-   - `host_ptr(ctx, gpa, len) -> hva`, 0 unless the whole range is guest RAM
-   - `set_irq(ctx, level)`: `hv_gic_set_spi` for that device. Each device keeps its own `ctx`.
-   - `map(ctx, gpa, hva, size)`: `hv_vm_map(hva, gpa, size, READ|WRITE)`
-   - `unmap(ctx, gpa, size)`: `hv_vm_unmap`
-2. `pipe = pipe_new(host_ptr, set_irq, ctx)`, `sync = sync_new(...)`, `area = as_new(area_size)`. `area_size` must equal the BAR1 size.
-3. `hub = connect_renderer(ctx, host_ptr, map, unmap, sync, area)`, then `Gfx.start(hub, emulator_dir, 1080, 2400, 35, 3, stock_features())`. It returns 0, or a negative code with the text at `Gfx.error()`.
-4. Route MMIO to `pipe_mmio_*`, `sync_mmio_*` and `as_mmio_*` as `(device, offset, size[, value])`.
-5. Call `as_set_base(area, gpa)` whenever the guest moves BAR1, before it uses the area.
-
-Rules:
 - **Callbacks run on renderer threads.** `set_irq` runs under a device lock, so it must not call back into the device.
-- **Start the renderer before the vCPUs run.** Before that, `opengles` opens fail with INVAL.
 - **One start per process.** The library keeps global state.
-- **Exit with `_exit` after `Gfx.stop()`,** as the demo does.
-- **Reset:** the pipe resets itself when a booting driver reads VERSION. Call `sync_reset` and `as_reset` yourself on guest reboot, and unmap any BAR1 ranges still mapped.
+- **Never call `Renderer::finish()` before a save.** It stops the render threads for good. Pause with `pauseAllPreSave`, once.
+- **Leave with `_exit`.** The library's static destructors are not safe with threads running.
 - **Unknown pipe names** are refused and printed to stderr. Add services in `attach` in `pipe.blood`.
-
-Screenshots: `Gfx.read_frame(out, capacity, mut w, mut h, mut needed)`. Pass 0, 0 first to get the size. The result is top-down RGBA8888. 0 is success, -2 a small buffer, -1 a renderer that has not started. `Gfx.has_frame()` says whether the guest has posted anything.
+- **The window size passed to `showOpenGLSubwindow` is in points,** for the framebuffer too; the renderer multiplies by the pixel ratio.
+- **Loading the library is slow** because of weak-symbol lookups. The simulator re-executes itself once with the libraries in `DYLD_INSERT_LIBRARIES`.
 
 Boot properties the stock emulator sets for this path:
 
@@ -60,7 +21,7 @@ Boot properties the stock emulator sets for this path:
     androidboot.hardware.vulkan=ranchu
     androidboot.qemu.cpuvulkan.version=4206592
 
-Leave out `androidboot.qemu.hwcodec.*`. Stock sets those to 2; they select host video decoding through address-space type 1, which is untested here.
+Leave out `androidboot.qemu.hwcodec.*`. Stock sets those to 2; they select host video decoding through address-space type 1, which is not implemented here.
 
 ## Why there is a C++ shim
 
@@ -77,7 +38,7 @@ Source: gfxstream b66a9ae, aemu 18a5bae, qemu 09c9c8d (qemu says 37.4.5; no 37.3
 3. `initLibrary() -> unique_ptr<RenderLib>`; `setLogLevel` (1 fatal to 6 verbose), `setRenderer(HOST=1)`, `setGuestAndroidApiLevel(35)`.
 4. Build a `FeatureSet` with the exported copy constructor `_ZN9gfxstream4host10FeatureSetC1ERKS1_` (0x1d18 bytes) and `processFeatureString("Name:enabled", reason)`. This avoids depending on its layout.
 5. `setSyncDevice` (6 functions), `setGrallocImplementation(GOLDFISH=1)`, `setDmaOps` (2), `setVmOps` (10), `address_space_set_vm_operations` (flat table; slot 16 map, 17 unmap, 23 gpa to hva), `address_space_set_hw_funcs` (8), `setAddressSpaceDeviceControlOps`, `setWindowOps` (5), `setDisplayOps` (17).
-6. `initRenderer(w, h, features, useSubWindow=false) -> shared_ptr<Renderer>`.
+6. `initRenderer(w, h, features, useSubWindow=true) -> shared_ptr<Renderer>`.
 7. `injectConsoleAgents` with a stand-in. The address-space code reads two ints from `AndroidHwConfig` through factory slot 23, then slot 2: 0xa8 write buffer size (1048576) and 0xac write step (4096).
 8. `AddressSpaceGraphicsContext::setConsumer(ConsumerInterface)` with 10 `std::function`s.
 

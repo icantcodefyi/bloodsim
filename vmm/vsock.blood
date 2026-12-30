@@ -83,6 +83,7 @@ priv fn accept_guest(m: u64, slot: u64, hport: u64, gport: u64, alloc: u64, fwd:
             if op == 1 && hport == SERVICE_PORT {
                 w64(c + C_STATE, 2)
                 gfx.service_open(record(m, c), 0)
+                gfx.service_zone(record(m, c), m + M_ZONE)
                 let _ = send(m, slot, c, 2, 0, 0)
             } else { let _ = send(m, slot, c, 3, 0, 0) }
             return
@@ -165,6 +166,7 @@ fn vsock_kick(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
         if c == 0 {
             if op != 0 && op != 3 { accept_guest(m, slot, hport, gport, alloc, fwd, op) }
         } else if !known {
+            say("bloodsim: Android asked for a service that does not exist here: ${gfx.service_name(record(m, c))}")
             let _ = send(m, slot, c, 3, 0, 0)
             drop_conn(c)
         } else if (op == 3 || op == 4) {

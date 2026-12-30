@@ -8,6 +8,8 @@ const V_KIND: u64 = 0
 const V_IN: u64 = 8
 const V_HEAD: u64 = 16
 const V_TAIL: u64 = 24
+/// The host's timezone name, up to 32 bytes, NUL-padded.
+const V_ZONE: u64 = 0x20
 const V_INBUF: u64 = 0x40
 const V_OUTBUF: u64 = 0x1000
 const V_INCAP: u64 = 0xfc0
@@ -18,6 +20,8 @@ pub const K_SENSORS: u64 = 2
 pub const K_MISC: u64 = 3
 /// Accepts and ignores whatever the guest sends.
 pub const K_SINK: u64 = 4
+/// The list of host webcams, which is always empty. Android's camera service spins without an answer.
+pub const K_CAMERA: u64 = 5
 
 /// The service behind a pipe name, or zero when there is none.
 pub fn service_kind(name: str) -> u64 {
@@ -25,7 +29,8 @@ pub fn service_kind(name: str) -> u64 {
         "pipe:qemud:boot-properties" => K_PROPS
         "pipe:qemud:sensors" => K_SENSORS
         "pipe:QemuMiscPipe" => K_MISC
-        "pipe:qemud:gps" | "pipe:qemud:fingerprintlisten" | "pipe:qemud:logcat" => K_SINK
+        "pipe:qemud:camera" => K_CAMERA
+        "pipe:clipboard" | "pipe:qemud:gps" | "pipe:qemud:fingerprintlisten" | "pipe:qemud:logcat" => K_SINK
         _ => 0
     }
 }
@@ -37,8 +42,24 @@ pub fn service_open(s: u64, kind: u64) needs { std.Unsafe } {
     w64(s + V_TAIL, 0)
 }
 
+/// Gives a record the 32-byte timezone name at `zone`, for the boot properties.
+pub fn service_zone(s: u64, zone: u64) needs { std.Unsafe } {
+    for i in 0..4u64 { w64(s + V_ZONE + 8 * i, r64(zone + 8 * i)) }
+}
+
 /// Bytes waiting for the guest.
 pub fn service_ready(s: u64) -> u64 needs { std.Unsafe } { r64(s + V_TAIL) - r64(s + V_HEAD) }
+
+/// The name a fresh record received, for reporting one that has no service.
+pub fn service_name(s: u64) -> str needs { std.Unsafe } {
+    let name = std.bytes.Bytes.new()
+    for i in 0..256u64 {
+        let b = r8(s + V_INBUF + i)
+        if b == 0 { break }
+        name.push_byte(b.to_u8())
+    }
+    name.to_str() ?? "?"
+}
 
 priv fn emit(s: u64, b: u64) needs { std.Unsafe } {
     if service_ready(s) < V_OUTCAP {
@@ -95,6 +116,16 @@ pub fn service_write(s: u64, from: u64, n: u64) -> bool needs { std.Unsafe } {
 priv fn receive(s: u64, from: u64, n: u64) needs { std.Unsafe } {
     let kind = r64(s + V_KIND)
     if kind == K_SINK { return }
+    if kind == K_CAMERA {
+        // Queries end in a NUL. Replies carry eight hex digits of length.
+        for i in 0..n {
+            if r8(from + i) == 0 {
+                let none = "00000005ok:\n\u{0}"
+                for k in 0..none.len() { emit(s, none.byte(k).to_u64()) }
+            }
+        }
+        return
+    }
     for i in 0..n {
         let at = r64(s + V_IN)
         if at < V_INCAP { w8(s + V_INBUF + at, r8(from + i)) }
@@ -131,6 +162,9 @@ priv fn deframe(s: u64) needs { std.Unsafe } {
         framed(s, "qemu.hw.mainkeys=1")
         framed(s, "dalvik.vm.heapsize=576m")
         framed(s, "net.wifi_mac_prefix=5554")
+        let zone = std.bytes.Bytes.new()
+        for i in 0..32u64 { if r8(s + V_ZONE + i) != 0 { zone.push_byte(r8(s + V_ZONE + i).to_u8()) } }
+        if zone.len() > 0 { framed(s, "qemu.timezone=${zone.to_str() ?? "UTC"}") }
         framed(s, "\u{0}")
     } else if kind == K_SENSORS && text.starts_with("list-sensors") {
         framed(s, "0")

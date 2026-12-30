@@ -18,6 +18,12 @@ test "boot properties arrive framed, even when the request is split" {
         let n = service_read(s, io, 4096)
         assert text_of(io, n).starts_with("0017qemu.sf.lcd_density=420")
         assert service_ready(s) == 0
+        copy_in(io, "Asia/Tokyo")
+        for i in 10..32u64 { w8(io + i, 0) }
+        service_zone(s, io)
+        copy_in(io, "0004list")
+        let _ = service_write(s, io, 8)
+        assert text_of(io, service_read(s, io, 4096)).contains("0018qemu.timezone=Asia/Tokyo")
     }
 }
 
@@ -47,5 +53,17 @@ test "a fresh record reads the service name first" {
         w64(s + 8, 0)
         copy_in(io, "pipe:nothing\u{0}")
         assert !service_write(s, io, 13)
+    }
+}
+
+test "the webcam list is empty but answered" {
+    provide { std.Unsafe, Os } {
+        let s = Os.mmap(0, 0x8000, 3, 0x1002, -1, 0)
+        let io = s + 0x4000
+        service_open(s, service_kind("pipe:qemud:camera"))
+        copy_in(io, "list\u{0}")
+        let _ = service_write(s, io, 5)
+        assert service_read(s, io, 64) == 13
+        assert text_of(io, 12) == "00000005ok:\n"
     }
 }
