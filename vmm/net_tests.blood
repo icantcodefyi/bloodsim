@@ -1,0 +1,37 @@
+namespace vmm
+
+test "sequence arithmetic wraps at 2^32" {
+    assert(seq_add(0xffffffff, 2) == 1)
+    assert(seq_sub(1, 0xffffffff) == 2)
+}
+
+test "name server comes from the first IPv4 entry" {
+    assert(parse_name_server("# c\nnameserver fe80::1%en0\nnameserver 192.168.1.254\nnameserver 8.8.8.8\n") == 0xc0a801fe)
+    assert(parse_name_server("nameserver 1.2.3\nnameserver 1.2.3.999\n") == 0)
+    assert(parse_name_server("") == 0)
+}
+
+test "checksum matches the RFC 1071 example, at any length" {
+    provide { std.Unsafe, Os } {
+        let a = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+        let bytes: [u8; 9] = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7, 0x80]
+        copy_in(a, bytes)
+        // Sums are in memory order: 0xddf2 on the wire reads as 0xf2dd.
+        assert(sum16(a, 8, 0) == 0xf2dd)
+        assert(sum16(a, 9, 0) == 0xf35d)
+    }
+}
+
+test "ring copies wrap" {
+    provide { std.Unsafe, Os } {
+        let ring = Os.mmap(0, RING, 3, 0x1002, -1, 0)
+        let a = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+        for i in 0..100u64 { w8(a + i, i + 1) }
+        ring_copy(ring, RING - 30, a, 100, true)
+        assert(r8(ring + RING - 1) == 30)
+        assert(r8(ring) == 31)
+        ring_copy(ring, RING - 30, a + 200, 100, false)
+        for i in 0..100u64 { assert(r8(a + 200 + i) == i + 1) }
+        assert(r8(a + 300) == 0)
+    }
+}

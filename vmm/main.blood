@@ -10,7 +10,7 @@ pub const VIRTIO: u64 = 0x0a000000
 pub const GICR: u64 = 0x10000000
 
 /// Machine-state block layout.
-pub const STATE_SIZE: u64 = 0x144000
+pub const STATE_SIZE: u64 = 0x18c000
 pub const M_RAM: u64 = 0
 pub const M_RAM_SIZE: u64 = 8
 pub const M_NCPU: u64 = 16
@@ -34,6 +34,8 @@ pub const M_PRIMECELL: u64 = 0x600
 pub const M_CONNS: u64 = 0x1000
 /// One 16 KiB text-service record per connection, then a page of scratch.
 pub const M_SERVICES: u64 = 0x40000
+/// The radio and its NAT; see net.blood.
+pub const M_NET: u64 = 0x144000
 
 struct Bad { what: str }
 
@@ -96,11 +98,12 @@ priv fn cold(m: u64, mem: u64, dir: str, cpus: u64, ram: u64) needs { std.Unsafe
     with_bootconfig(mut rd, std.sys.Fs.read_text("$dir/bootconfig.txt")?)
     copy_in(mem + 0x8000000, rd.view_of())
 
-    let slots: Vec<u64> = [0, 2, 3, 0x19, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f]
+    let slots: Vec<u64> = [0, 2, 3, WIFI_SLOT, 0x19, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f]
     add_dev(m, 0, 19, 0, 3)
     w64(dev_at(m, 0) + D_CONFIG, 3)
     add_dev(m, TOUCH_SLOT, 18, 0, 2)
     add_dev(m, KEYS_SLOT, 18, 0, 2)
+    add_dev(m, WIFI_SLOT, 29, 0, 2)
     add_dev(m, 0x19, 4, 0, 1)
     for i in 0..5u64 { add_dev(m, 0x1b + i, 2, 0, 1) }
 
@@ -159,6 +162,7 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, window: b
     w64(m + M_RAM, mem)
     w64(m + M_PORT, port)
     let _ = Os.pipe(m + M_PIPE)
+    net_init(m)
     add_disk(m, 0x1b, "$dir/system.img", true)?
     add_disk(m, 0x1c, "$dir/live/cache.img", false)?
     add_disk(m, 0x1d, "$dir/live/userdata.img", false)?
@@ -198,6 +202,7 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool, window: b
     w64(m + M_GO, 1)
     Os.barrier()
     spawn(m | T_VSOCK)
+    spawn(m | T_NET)
     say("bloodsim: running after ${(Os.ticks() - t0) / 24} us (adb 127.0.0.1:$port)")
     if window {
         spawn(m | T_CONTROL)
@@ -280,6 +285,7 @@ priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os,
 const T_VSOCK: u64 = 100
 const T_GRAPHICS: u64 = 101
 const T_CONTROL: u64 = 102
+const T_NET: u64 = 103
 const T_READER: u64 = 110
 
 priv shareable extern service Threads {
@@ -291,10 +297,11 @@ priv shareable extern service Threads {
 /// Thread entry. The state block is page aligned, so the low bits of `arg` name the job.
 @c_fn("bloodsim_thread")
 pub fn bloodsim_thread(arg: u64) -> u64 {
-    provide { std.Unsafe, Hv, HvSnap, Os, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } {
+    provide { std.Unsafe, Hv, HvSnap, Os, Net, Callbacks, gfx.Os, gfx.Vmm, gfx.Gfx } {
         let m = arg & ~0xfffu64
         let job = arg & 0xfff
         if job == T_VSOCK { vsock_loop(m, 0, r64(m + M_PORT)) }
+        else if job == T_NET { net_loop(m) }
         else if job == T_GRAPHICS { graphics_main(m) }
         else if job == T_CONTROL { control(m, c_text(r64(m + M_GDIR))) }
         else if job >= T_READER { read_ahead(m, job - T_READER) }

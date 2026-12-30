@@ -36,7 +36,7 @@ priv fn mmio_read(m: u64, a: u64, size: u64) -> u64 needs { std.Unsafe, Os, gfx.
     0
 }
 
-priv fn mmio_write(m: u64, a: u64, v: u64, size: u64) needs { std.Unsafe, Hv, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
+priv fn mmio_write(m: u64, a: u64, v: u64, size: u64) needs { std.Unsafe, Hv, Os, Net, gfx.Os, gfx.Vmm, gfx.Gfx } {
     if a >= VIRTIO && a < VIRTIO + 0x4000 { virtio_write(m, (a - VIRTIO) / 0x200, a & 0x1ff, v); return }
     if a >= PIPE && a < PIPE + 0x1000 { await_graphics(m); gfx.pipe_mmio_write(r64(m + M_GPIPE), a - PIPE, size, v); return }
     if a >= SYNC && a < SYNC + 0x1000 { await_graphics(m); gfx.sync_mmio_write(r64(m + M_GSYNC), a - SYNC, size, v); return }
@@ -92,7 +92,7 @@ priv fn hypercall(m: u64, cpu: u64, vcpu: u64) needs { std.Unsafe, Hv, Os } {
     set(vcpu, 0, ret)
 }
 
-pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
+pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os, Net, gfx.Os, gfx.Vmm, gfx.Gfx } {
     let _ = Os.qos(0x21, 0)
     let c = m + M_CPUS + cpu * 0x20
     let vcpu: u64 = 0
@@ -128,7 +128,7 @@ pub fn vcpu_main(m: u64, cpu: u64) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Os, g
     }
 }
 
-priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe, Hv, HvSnap, Os, gfx.Os, gfx.Vmm, gfx.Gfx } {
+priv fn run_until_off(m: u64, cpu: u64, vcpu: u64, exit: u64) needs { std.Unsafe, Hv, HvSnap, Os, Net, gfx.Os, gfx.Vmm, gfx.Gfx } {
     let c = m + M_CPUS + cpu * 0x20
     loop {
         if r64(m + M_PAUSE) != 0 { park(m, cpu, vcpu) }

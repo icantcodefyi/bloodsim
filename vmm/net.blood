@@ -1,0 +1,891 @@
+/// Networking: a virtio radio (mac80211_hwsim's transport), an open access point, and a user-mode
+/// TCP/IP NAT behind it. Uses ordinary host sockets, so it needs no privileges.
+///
+/// The guest is 10.0.2.16. 10.0.2.2 is the Mac's own loopback and 10.0.2.3 its DNS server, as in
+/// the stock emulator. Everything runs under the device lock, on whichever thread has work.
+namespace vmm
+
+pub const WIFI_SLOT: u64 = 4
+const M_TCP: u64 = 0x145000
+const M_UDP: u64 = 0x149000
+const M_NBUF: u64 = 0x14a000
+const M_FIFO: u64 = 0x14c000
+const FIFO: u64 = 0x40000
+
+/// Header fields, from M_NET.
+const N_RADIO: u64 = M_NET
+const N_STATION: u64 = M_NET + 8
+const N_JOINED: u64 = M_NET + 16
+const N_HEAD: u64 = M_NET + 24
+const N_TAIL: u64 = M_NET + 32
+const N_RINGS: u64 = M_NET + 40
+const N_PIPE: u64 = M_NET + 48
+const N_WAKE: u64 = M_NET + 56
+const N_BEACON: u64 = M_NET + 64
+const N_NEXT: u64 = M_NET + 72
+const N_IPID: u64 = M_NET + 80
+
+/// TCP records: 128 of 0x80 bytes. Sequence numbers are kept modulo 2^32.
+const TCPS: u64 = 128
+const RING: u64 = 0x40000
+/// 0 free, 1 connecting, 2 open, 3 lost its host socket (reset the guest's end)
+const T_STATE: u64 = 0
+const T_FD: u64 = 8
+const T_GPORT: u64 = 16
+const T_IP: u64 = 24
+const T_PORT: u64 = 32
+/// Next byte expected from the guest, and how much of the stream the host socket has taken.
+const T_RCV: u64 = 40
+const T_OUT: u64 = 48
+/// To the guest: oldest unacknowledged, next to send, end of the data read from the host.
+const T_UNA: u64 = 56
+const T_NXT: u64 = 64
+const T_END: u64 = 72
+const T_WND: u64 = 80
+const T_SCALE: u64 = 88
+const T_MSS: u64 = 96
+const T_FLAGS: u64 = 104
+const T_TIME: u64 = 112
+const T_EDGE: u64 = 120
+const GUEST_FIN: u64 = 1
+const HOST_FIN: u64 = 2
+const SHUT: u64 = 4
+const ACK: u64 = 8
+const PROBE: u64 = 16
+const DUP: u64 = 0x100
+
+/// UDP records: 64 of 0x40 bytes.
+const UDPS: u64 = 64
+const U_STATE: u64 = 0
+const U_FD: u64 = 8
+const U_GPORT: u64 = 16
+const U_IP: u64 = 24
+const U_PORT: u64 = 32
+const U_TIME: u64 = 40
+
+const GUEST_IP: u64 = 0x0a000210
+const GATEWAY: u64 = 0x0a000202
+const DNS: u64 = 0x0a000203
+/// Channel 6.
+const FREQ: u64 = 2437
+/// Offsets in an outgoing radio message: 802.11 frame, IP packet, transport header.
+const AT_FRAME: u64 = 60
+const AT_IP: u64 = 92
+const AT_L4: u64 = 112
+const TICKS_MS: u64 = 24000
+
+pub shareable extern service Net {
+    fn connect(fd: i32, addr: u64, len: u32) -> i32 = "connect"
+    fn getsockopt(fd: i32, level: i32, opt: i32, val: u64, len: u64) -> i32 = "getsockopt"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn errno() -> u64 = "__error"
+}
+
+priv fn b16(a: u64) -> u64 needs { std.Unsafe } { (r8(a) << 8) | r8(a + 1) }
+priv fn b32(a: u64) -> u64 needs { std.Unsafe } { (b16(a) << 16) | b16(a + 2) }
+priv fn p16(a: u64, v: u64) needs { std.Unsafe } { w8(a, (v >> 8) & 0xff); w8(a + 1, v & 0xff) }
+priv fn p32(a: u64, v: u64) needs { std.Unsafe } { p16(a, (v >> 16) & 0xffff); p16(a + 2, v & 0xffff) }
+@inline
+fn seq_sub(a: u64, b: u64) -> u64 { a.wrapping_sub(b) & 0xffffffff }
+@inline
+fn seq_add(a: u64, b: u64) -> u64 { (a + b) & 0xffffffff }
+
+/// The Internet checksum's running sum over `n` bytes, folded to 16 bits, in memory byte order.
+fn sum16(a: u64, n: u64, start: u64) -> u64 needs { std.Unsafe } {
+    let s = start
+    let i: u64 = 0
+    while i + 4 <= n { s += r32(a + i); i += 4 }
+    if i + 2 <= n { s += r16(a + i); i += 2 }
+    if i < n { s += r8(a + i) }
+    while s > 0xffff { s = (s & 0xffff) + (s >> 16) }
+    s
+}
+
+priv fn swap16(v: u64) -> u64 { ((v & 0xff) << 8) | (v >> 8) }
+
+// ---- radio ----
+
+priv fn rx_ready(m: u64) -> bool needs { std.Unsafe } {
+    let q = dev_at(m, WIFI_SLOT) + D_QUEUES + 0x40
+    let avail = host_of(m, r64(q + Q_AVAIL), 4)
+    r64(q + Q_READY) != 0 && avail != 0 && r16(avail + 2) != r64(q + Q_LAST)
+}
+
+priv fn to_guest(m: u64, from: u64, n: u64) needs { std.Unsafe, Hv, Os } {
+    let q = dev_at(m, WIFI_SLOT) + D_QUEUES + 0x40
+    let head = q_pop(m, q)
+    if head == 0xffffffff { return }
+    let done: u64 = 0
+    q_walk(m, q, head) { h, cap, w =>
+        if w && done == 0 && cap >= n { let _ = Os.memcpy(h, from, n); done = n }
+    }
+    q_push(m, q, head, done)
+    raise(m, WIFI_SLOT)
+}
+
+/// Space left in the queue of messages that wait for a guest buffer. The driver posts only one.
+priv fn fifo_room(m: u64) -> u64 needs { std.Unsafe } { FIFO - (r64(m + N_TAIL) - r64(m + N_HEAD)) }
+
+/// Sends the `n`-byte message at `a`, or queues it. A full queue drops it, as a radio would.
+priv fn emit(m: u64, a: u64, n: u64) needs { std.Unsafe, Hv, Os } {
+    if r64(m + N_HEAD) == r64(m + N_TAIL) && rx_ready(m) { to_guest(m, a, n); return }
+    // Records are contiguous: a length word, then the message, or a zero length to skip to the start.
+    let need = (n + 8 + 7) & ~7u64
+    let at = r64(m + N_TAIL) % FIFO
+    let skip = if at + need > FIFO { FIFO - at } else { 0 }
+    if fifo_room(m) < need + skip { return }
+    if skip != 0 { w64(m + M_FIFO + at, 0) }
+    let to = m + M_FIFO + (r64(m + N_TAIL) + skip) % FIFO
+    w64(to, n)
+    let _ = Os.memcpy(to + 8, a, n)
+    w64(m + N_TAIL, r64(m + N_TAIL) + skip + need)
+}
+
+priv fn attr(a: u64, kind: u64, len: u64) -> u64 needs { std.Unsafe } {
+    w16(a, len + 4)
+    w16(a + 2, kind)
+    a + 4
+}
+
+/// Fills in the netlink wrapping of the 802.11 frame at AT_FRAME and sends it.
+priv fn send_frame(m: u64, len: u64) needs { std.Unsafe, Hv, Os } {
+    let b = m + M_NBUF
+    let total = AT_FRAME + ((len + 3) & ~3u64)
+    let _ = Os.memset(b, 0, 56)
+    w32(b, total)
+    w8(b + 16, 2)
+    w8(b + 17, 1)
+    w64(attr(b + 20, 1, 6), r64(m + N_RADIO))
+    w32(attr(b + 32, 5, 4), 11)
+    w32(attr(b + 40, 6, 4), 0xffffffce)
+    w32(attr(b + 48, 19, 4), FREQ)
+    let _ = attr(b + 56, 3, len)
+    emit(m, b, total)
+}
+
+priv fn put_bssid(a: u64) needs { std.Unsafe } { p16(a, 0x0215); p32(a + 2, 0xb2000100) }
+priv fn put_router(a: u64) needs { std.Unsafe } { p16(a, 0x5255); p32(a + 2, 0x0a000202) }
+
+/// Starts a management frame to `to` and returns the address of its body.
+priv fn manage(m: u64, subtype: u64, to: u64) -> u64 needs { std.Unsafe } {
+    let f = m + M_NBUF + AT_FRAME
+    w32(f, subtype << 4)
+    w64(f + 4, to)
+    put_bssid(f + 10)
+    put_bssid(f + 16)
+    w16(f + 22, 0)
+    f + 24
+}
+
+priv fn put_rates(a: u64) -> u64 needs { std.Unsafe } {
+    // Basic 1, 2, 5.5, 11; then 6, 9, 12, 18 and 24, 36, 48, 54 Mb/s.
+    w16(a, 0x0801)
+    w64(a + 2, 0x2418120c968b8482)
+    w16(a + 10, 0x0432)
+    w32(a + 12, 0x6c604830)
+    a + 16
+}
+
+/// A beacon (8) or probe response (5) for the network "AndroidWifi", which Android joins itself.
+priv fn announce(m: u64, subtype: u64, to: u64) needs { std.Unsafe, Hv, Os } {
+    let a = manage(m, subtype, to)
+    w64(a, Os.ticks() / 24)
+    // About one beacon a second, so an idle guest stays idle.
+    w16(a + 8, 1000)
+    w16(a + 10, 0x0021)
+    w16(a + 12, 11 << 8)
+    copy_in(a + 14, "AndroidWifi")
+    let e = put_rates(a + 25)
+    w8(e, 3)
+    w8(e + 1, 1)
+    w8(e + 2, 6)
+    e += 3
+    if subtype == 8 {
+        w32(e, 0x01000405)
+        w16(e + 4, 0)
+        e += 6
+    }
+    send_frame(m, e - (m + M_NBUF + AT_FRAME))
+}
+
+/// Tells the driver that a frame it sent was received; it holds each frame until then.
+priv fn tx_status(m: u64, flags: u64, info: u64, cookie: u64) needs { std.Unsafe, Hv, Os } {
+    let b = m + M_NBUF
+    let _ = Os.memset(b, 0, 72)
+    w32(b, 72)
+    w8(b + 16, 3)
+    w8(b + 17, 1)
+    w64(attr(b + 20, 2, 6), r64(m + N_RADIO))
+    w32(attr(b + 32, 4, 4), flags | (if flags & 2 == 0 { 4 } else { 0 }))
+    w32(attr(b + 40, 6, 4), 0xffffffce)
+    w64(attr(b + 48, 7, 8), info)
+    w64(attr(b + 60, 8, 8), cookie)
+    emit(m, b, 72)
+}
+
+/// One netlink message from the guest's radio driver.
+priv fn from_radio(m: u64, a: u64, len: u64) needs { std.Unsafe, Hv, Os, Net } {
+    if len < 20 || r8(a + 16) != 2 { return }
+    let frame: u64 = 0
+    let size: u64 = 0
+    let flags: u64 = 0
+    let info: u64 = 0
+    let cookie: u64 = 0
+    let freq: u64 = 0
+    let at: u64 = 20
+    while at + 4 <= len {
+        let n = r16(a + at)
+        let kind = r16(a + at + 2) & 0x3fff
+        if n < 4 || at + n > len { break }
+        let p = a + at + 4
+        if kind == 2 && n == 10 { w64(m + N_RADIO, r32(p) | (r16(p + 4) << 32)) }
+        else if kind == 3 { frame = p; size = n - 4 }
+        else if kind == 4 && n == 8 { flags = r32(p) }
+        else if kind == 7 && n >= 12 { info = r64(p) }
+        else if kind == 8 && n == 12 { cookie = r64(p) }
+        else if kind == 19 && n == 8 { freq = r32(p) }
+        at += (n + 3) & ~3u64
+    }
+    if size < 24 { return }
+    tx_status(m, flags, info, cookie)
+    if freq == FREQ || freq == 0 { from_station(m, frame, size) }
+}
+
+/// The access point: open authentication, one station.
+priv fn from_station(m: u64, f: u64, size: u64) needs { std.Unsafe, Hv, Os, Net } {
+    let kind = (r8(f) >> 2) & 3
+    let subtype = r8(f) >> 4
+    let sta = r32(f + 10) | (r16(f + 14) << 32)
+    if kind == 0 {
+        if subtype == 4 {
+            let named = size >= 26 && r8(f + 25) != 0
+            if !named || (size >= 37 && r8(f + 25) == 11 && r32(f + 26) == 0x72646e41) { announce(m, 5, sta) }
+        } else if subtype == 11 && size >= 30 {
+            let a = manage(m, 11, sta)
+            w16(a, 0)
+            w16(a + 2, 2)
+            w16(a + 4, 0)
+            send_frame(m, 30)
+        } else if subtype == 0 || subtype == 2 {
+            w64(m + N_STATION, sta)
+            w64(m + N_JOINED, 1)
+            let a = manage(m, subtype + 1, sta)
+            w16(a, 0x0021)
+            w16(a + 2, 0)
+            w16(a + 4, 0xc001)
+            send_frame(m, put_rates(a + 6) - (m + M_NBUF + AT_FRAME))
+        } else if subtype == 10 || subtype == 12 { w64(m + N_JOINED, 0) }
+        return
+    }
+    let head: u64 = if subtype & 8 != 0 { 26 } else { 24 }
+    if kind != 2 || subtype & 4 != 0 || size < head + 8 { return }
+    let ether = b16(f + head + 6)
+    if ether == 0x0806 { arp(m, f + head + 8, size - head - 8) }
+    else if ether == 0x0800 { from_ip(m, f + head + 8, size - head - 8) }
+}
+
+/// Sends the `len`-byte packet already at AT_IP to the station.
+priv fn send_packet(m: u64, ether: u64, len: u64) needs { std.Unsafe, Hv, Os } {
+    let f = m + M_NBUF + AT_FRAME
+    w32(f, 0x0208)
+    w64(f + 4, r64(m + N_STATION))
+    put_bssid(f + 10)
+    put_router(f + 16)
+    w16(f + 22, 0)
+    w32(f + 24, 0x0003aaaa)
+    w16(f + 28, 0)
+    p16(f + 30, ether)
+    send_frame(m, 32 + len)
+}
+
+priv fn arp(m: u64, a: u64, len: u64) needs { std.Unsafe, Hv, Os } {
+    if len < 28 || b16(a + 6) != 1 { return }
+    let want = b32(a + 24)
+    // The router answers for its subnet, except the guest's own address (it probes for conflicts).
+    if want >> 8 != GATEWAY >> 8 || want == GUEST_IP { return }
+    let b = m + M_NBUF + AT_IP
+    let _ = Os.memcpy(b, a, 6)
+    p16(b + 6, 2)
+    put_router(b + 8)
+    p32(b + 14, want)
+    let _ = Os.memcpy(b + 18, a + 8, 10)
+    send_packet(m, 0x0806, 28)
+}
+
+// ---- IP ----
+
+/// Adds IP and transport checksums to a `len`-byte transport segment at AT_L4 and sends it.
+priv fn send_ip(m: u64, proto: u64, from: u64, to: u64, len: u64) needs { std.Unsafe, Hv, Os } {
+    let ip = m + M_NBUF + AT_IP
+    w16(ip, 0x0045)
+    p16(ip + 2, 20 + len)
+    let id = r64(m + N_IPID) + 1
+    w64(m + N_IPID, id)
+    p16(ip + 4, id & 0xffff)
+    w16(ip + 6, 0x0040)
+    w8(ip + 8, 64)
+    w8(ip + 9, proto)
+    w16(ip + 10, 0)
+    p32(ip + 12, from)
+    p32(ip + 16, to)
+    w16(ip + 10, 0xffff - sum16(ip, 20, 0))
+    let field = ip + 20 + (if proto == 6 { 16 } else if proto == 17 { 6 } else { 2 })
+    w16(field, 0)
+    let pseudo = if proto == 1 { 0 } else { sum16(ip + 12, 8, swap16(proto) + swap16(len)) }
+    let c = 0xffff - sum16(ip + 20, len, pseudo)
+    w16(field, if c == 0 && proto == 17 { 0xffff } else { c })
+    send_packet(m, 0x0800, 20 + len)
+}
+
+priv fn from_ip(m: u64, ip: u64, room: u64) needs { std.Unsafe, Hv, Os, Net } {
+    if room < 20 || r8(ip) >> 4 != 4 { return }
+    let head = (r8(ip) & 15) * 4
+    let len = b16(ip + 2)
+    // Fragments are dropped; Android does path MTU discovery.
+    if head < 20 || len > room || len < head + 8 || b16(ip + 6) & 0x3fff != 0 { return }
+    let p = ip + head
+    let n = len - head
+    let to = b32(ip + 16)
+    let proto = r8(ip + 9)
+    if proto == 6 && n >= 20 { from_tcp(m, p, n, to) }
+    else if proto == 17 {
+        if b16(p + 2) == 67 { dhcp(m, p + 8, n - 8) }
+        else if b32(ip + 12) == GUEST_IP && to < 0xe0000000 { from_udp(m, p, n, to) }
+    } else if proto == 1 && r8(p) == 8 && to == GATEWAY && n <= 1480 {
+        let _ = Os.memcpy(m + M_NBUF + AT_L4, p, n)
+        w16(m + M_NBUF + AT_L4, 0)
+        send_ip(m, 1, to, GUEST_IP, n)
+    }
+}
+
+priv fn dhcp(m: u64, a: u64, len: u64) needs { std.Unsafe, Hv, Os } {
+    if len < 244 || r8(a) != 1 || b32(a + 236) != 0x63825363 { return }
+    let kind: u64 = 0
+    let at: u64 = 240
+    while at + 2 < len && r8(a + at) != 255 {
+        if r8(a + at) == 0 { at += 1; continue }
+        if r8(a + at) == 53 { kind = r8(a + at + 2) }
+        at += 2 + r8(a + at + 1)
+    }
+    if kind != 1 && kind != 3 { return }
+    let u = m + M_NBUF + AT_L4
+    let b = u + 8
+    let _ = Os.memset(b, 0, 300)
+    let _ = Os.memcpy(b, a, 44)
+    w8(b, 2)
+    w32(b + 8, 0)
+    p32(b + 16, GUEST_IP)
+    p32(b + 20, GATEWAY)
+    p32(b + 236, 0x63825363)
+    let o = b + 240
+    p32(o, 0x35010000 | ((if kind == 1 { 2 } else { 5 }) << 8) | 0x36)
+    w8(o + 4, 4)
+    p32(o + 5, GATEWAY)
+    p16(o + 9, 0x3304)
+    p32(o + 11, 86400)
+    p16(o + 15, 0x0104)
+    p32(o + 17, 0xffffff00)
+    p16(o + 21, 0x0304)
+    p32(o + 23, GATEWAY)
+    p16(o + 27, 0x0604)
+    p32(o + 29, DNS)
+    w8(o + 33, 255)
+    p16(u, 67)
+    p16(u + 2, 68)
+    p16(u + 4, 308)
+    send_ip(m, 17, GATEWAY, 0xffffffff, 308)
+}
+
+/// The Mac's first IPv4 name server, read afresh so it follows network changes. 0 if none.
+priv fn name_server(scratch: u64) -> u64 needs { std.Unsafe, Os } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str("/etc/resolv.conf") catch { _ => return 0 }
+        let fd = Os.open(p, 0, 0)
+        if fd < 0 { return 0 }
+        let n = Os.read(fd, scratch, 4000)
+        let _ = Os.close(fd)
+        if n <= 0 { return 0 }
+        let text = std.bytes.Bytes.new()
+        for i in 0..n.to_u64() { text.push_byte(r8(scratch + i).to_u8()) }
+        parse_name_server(text.to_str() ?? "")
+    }
+}
+
+fn parse_name_server(text: str) -> u64 {
+    for line in text.split("\n") {
+        if line.starts_with("nameserver ") {
+            let parts = line[11..line.len()].trim().split(".")
+            if parts.len() == 4 {
+                let ip: u64 = 0
+                let good = true
+                for p in parts {
+                    let v = std.num.parse_u64(p) ?? 256
+                    if v > 255 { good = false } else { ip = ip * 256 + v }
+                }
+                if good { return ip }
+            }
+        }
+    }
+    0
+}
+
+/// Opens a non-blocking host socket towards the guest's idea of an address. -1 on failure.
+priv fn dial(m: u64, kind: i32, ip: u64, port: u64) -> i32 needs { std.Unsafe, Os, Net } {
+    let sa = m + M_NBUF + 0x1000
+    let real = if ip == GATEWAY { 0x7f000001 } else if ip == DNS { name_server(sa) } else { ip }
+    if real == 0 || (ip == DNS && port != 53) { return -1 }
+    let fd = Os.socket(2, kind, 0)
+    if fd < 0 { return -1 }
+    let _ = Net.fcntl(fd, 4, 4)
+    w32(sa, 1)
+    let _ = Os.setsockopt(fd, 0xffff, 0x1022, sa, 4)
+    if kind == 1 { let _ = Os.setsockopt(fd, 6, 1, sa, 4) }
+    w64(sa, 0)
+    w64(sa + 8, 0)
+    w16(sa, 0x0210)
+    p16(sa + 2, port)
+    p32(sa + 4, real)
+    if Net.connect(fd, sa, 16) != 0 && r32(Net.errno()) != 36 {
+        let _ = Os.close(fd)
+        return -1
+    }
+    w64(m + N_WAKE, 1)
+    fd
+}
+
+// ---- UDP ----
+
+priv fn from_udp(m: u64, p: u64, n: u64, to: u64) needs { std.Unsafe, Os, Net } {
+    let gport = b16(p)
+    let port = b16(p + 2)
+    let len = b16(p + 4)
+    if len < 8 || len > n { return }
+    let u: u64 = 0
+    let oldest = m + M_UDP
+    for i in 0..UDPS {
+        let x = m + M_UDP + i * 0x40
+        if r64(x + U_STATE) == 0 { if r64(oldest + U_STATE) != 0 { oldest = x } }
+        else if r64(x + U_GPORT) == gport && r64(x + U_IP) == to && r64(x + U_PORT) == port { u = x }
+        else if r64(oldest + U_STATE) != 0 && r64(x + U_TIME) < r64(oldest + U_TIME) { oldest = x }
+    }
+    if u == 0 {
+        u = oldest
+        close_udp(u)
+        let fd = dial(m, 2, to, port)
+        if fd < 0 { return }
+        w64(u + U_STATE, 1)
+        w64(u + U_FD, fd.to_u64())
+        w64(u + U_GPORT, gport)
+        w64(u + U_IP, to)
+        w64(u + U_PORT, port)
+    }
+    w64(u + U_TIME, Os.ticks())
+    let _ = Os.write(r64(u + U_FD).to_i32(), p + 8, len - 8)
+}
+
+priv fn close_udp(u: u64) needs { std.Unsafe, Os } {
+    if r64(u + U_STATE) != 0 { let _ = Os.close(r64(u + U_FD).to_i32()) }
+    w64(u + U_STATE, 0)
+}
+
+priv fn read_udp(m: u64, u: u64) needs { std.Unsafe, Hv, Os } {
+    let l4 = m + M_NBUF + AT_L4
+    for _ in 0..32u64 {
+        // Unread datagrams wait in the host's socket while the radio is behind.
+        if fifo_room(m) < FIFO / 2 { return }
+        let n = Os.read(r64(u + U_FD).to_i32(), l4 + 8, 2048)
+        if n < 0 { return }
+        w64(u + U_TIME, Os.ticks())
+        if n > 1472 { continue }
+        p16(l4, r64(u + U_PORT))
+        p16(l4 + 2, r64(u + U_GPORT))
+        p16(l4 + 4, n.to_u64() + 8)
+        send_ip(m, 17, r64(u + U_IP), GUEST_IP, n.to_u64() + 8)
+    }
+}
+
+// ---- TCP ----
+
+priv fn up_ring(m: u64, t: u64) -> u64 needs { std.Unsafe } { r64(m + N_RINGS) + (t - m - M_TCP) / 0x80 * 2 * RING }
+priv fn down_ring(m: u64, t: u64) -> u64 needs { std.Unsafe } { up_ring(m, t) + RING }
+priv fn has(t: u64, f: u64) -> bool needs { std.Unsafe } { r64(t + T_FLAGS) & f != 0 }
+priv fn mark(t: u64, f: u64) needs { std.Unsafe } { w64(t + T_FLAGS, r64(t + T_FLAGS) | f) }
+priv fn unmark(t: u64, f: u64) needs { std.Unsafe } { w64(t + T_FLAGS, r64(t + T_FLAGS) & ~f) }
+/// Bytes from the guest that the host socket has not taken yet.
+priv fn held(t: u64) -> u64 needs { std.Unsafe } { seq_sub(r64(t + T_RCV), r64(t + T_OUT)) - (if has(t, GUEST_FIN) { 1 } else { 0 }) }
+
+/// Copies between linear memory and a ring at stream position `pos`.
+fn ring_copy(ring: u64, pos: u64, linear: u64, n: u64, into: bool) needs { Os } {
+    let at = pos % RING
+    let first = if n < RING - at { n } else { RING - at }
+    if into {
+        let _ = Os.memcpy(ring + at, linear, first)
+        let _ = Os.memcpy(ring, linear + first, n - first)
+    } else {
+        let _ = Os.memcpy(linear, ring + at, first)
+        let _ = Os.memcpy(linear + first, ring, n - first)
+    }
+}
+
+/// Sends a segment whose `n` payload bytes are already in place after a header of `head` bytes.
+priv fn send_tcp(m: u64, t: u64, seq: u64, flags: u64, head: u64, n: u64) needs { std.Unsafe, Hv, Os } {
+    let l4 = m + M_NBUF + AT_L4
+    let free = RING - held(t)
+    p16(l4, r64(t + T_PORT))
+    p16(l4 + 2, r64(t + T_GPORT))
+    p32(l4 + 4, seq)
+    p32(l4 + 8, r64(t + T_RCV))
+    w8(l4 + 12, head << 2)
+    w8(l4 + 13, flags)
+    p16(l4 + 14, if flags & 2 != 0 { 0xffff } else { free >> 3 })
+    w32(l4 + 16, 0)
+    w64(t + T_EDGE, seq_add(r64(t + T_RCV), free))
+    unmark(t, ACK)
+    send_ip(m, 6, r64(t + T_IP), GUEST_IP, head + n)
+}
+
+priv fn syn_ack(m: u64, t: u64) needs { std.Unsafe, Hv, Os } {
+    // MSS 1460, window scale 3.
+    let o = m + M_NBUF + AT_L4 + 20
+    p32(o, 0x020405b4)
+    p32(o + 4, 0x01030303)
+    send_tcp(m, t, seq_sub(r64(t + T_UNA), 1), 0x12, 28, 0)
+}
+
+priv fn free_tcp(t: u64) needs { std.Unsafe, Os } {
+    if r64(t + T_STATE) != 3 { let _ = Os.close(r64(t + T_FD).to_i32()) }
+    w64(t + T_STATE, 0)
+}
+
+priv fn abort(m: u64, t: u64) needs { std.Unsafe, Hv, Os } {
+    send_tcp(m, t, r64(t + T_NXT), 0x14, 20, 0)
+    free_tcp(t)
+}
+
+/// Resets a segment that belongs to no connection.
+priv fn refuse(m: u64, p: u64, n: u64, to: u64) needs { std.Unsafe, Hv, Os } {
+    let l4 = m + M_NBUF + AT_L4
+    let flags = r8(p + 13)
+    if flags & 4 != 0 { return }
+    let len = n - (r8(p + 12) >> 4) * 4 + (if flags & 3 != 0 { 1 } else { 0 })
+    let seq = b32(p + 4)
+    let ack = b32(p + 8)
+    p16(l4, b16(p + 2))
+    p16(l4 + 2, b16(p))
+    p32(l4 + 4, if flags & 16 != 0 { ack } else { 0 })
+    p32(l4 + 8, seq_add(seq, len))
+    w16(l4 + 12, 0x1450)
+    w32(l4 + 14, 0)
+    w16(l4 + 18, 0)
+    send_ip(m, 6, to, GUEST_IP, 20)
+}
+
+priv fn open_tcp(m: u64, p: u64, head: u64, n: u64, to: u64) needs { std.Unsafe, Hv, Os, Net } {
+    for i in 0..TCPS {
+        let t = m + M_TCP + i * 0x80
+        if r64(t + T_STATE) == 0 {
+            let fd = if to < 0xe0000000 { dial(m, 1, to, b16(p + 2)) } else { -1 }
+            if fd < 0 { break }
+            let _ = Os.memset(t, 0, 0x80)
+            w64(t + T_STATE, 1)
+            w64(t + T_FD, fd.to_u64())
+            w64(t + T_GPORT, b16(p))
+            w64(t + T_IP, to)
+            w64(t + T_PORT, b16(p + 2))
+            w64(t + T_RCV, seq_add(b32(p + 4), 1))
+            w64(t + T_OUT, r64(t + T_RCV))
+            Os.random(t + T_UNA, 4)
+            w64(t + T_NXT, r64(t + T_UNA))
+            w64(t + T_END, r64(t + T_UNA))
+            w64(t + T_WND, b16(p + 14))
+            w64(t + T_MSS, 536)
+            w64(t + T_TIME, Os.ticks())
+            let at: u64 = 20
+            while at + 1 < head && r8(p + at) != 0 {
+                let kind = r8(p + at)
+                if kind == 1 { at += 1; continue }
+                if kind == 2 && at + 4 <= head { w64(t + T_MSS, b16(p + at + 2)) }
+                if kind == 3 && at + 3 <= head { w64(t + T_SCALE, r8(p + at + 2) & 15) }
+                at += if r8(p + at + 1) < 2 { 2 } else { r8(p + at + 1) }
+            }
+            if r64(t + T_MSS) > 1460 || r64(t + T_MSS) < 64 { w64(t + T_MSS, 1460) }
+            return
+        }
+    }
+    refuse(m, p, n, to)
+}
+
+priv fn from_tcp(m: u64, p: u64, n: u64, to: u64) needs { std.Unsafe, Hv, Os, Net } {
+    let head = (r8(p + 12) >> 4) * 4
+    let flags = r8(p + 13)
+    if head < 20 || head > n { return }
+    let t: u64 = 0
+    for i in 0..TCPS {
+        let x = m + M_TCP + i * 0x80
+        if r64(x + T_STATE) != 0 && r64(x + T_GPORT) == b16(p) && r64(x + T_IP) == to && r64(x + T_PORT) == b16(p + 2) { t = x }
+    }
+    if t == 0 {
+        if flags & 0x16 == 2 { open_tcp(m, p, head, n, to) } else { refuse(m, p, n, to) }
+        return
+    }
+    if flags & 4 != 0 { free_tcp(t); return }
+    if r64(t + T_STATE) != 2 { return }
+    if flags & 2 != 0 { syn_ack(m, t); return }
+
+    let seq = b32(p + 4)
+    let len = n - head
+    let wnd = b16(p + 14) << r64(t + T_SCALE)
+    if flags & 16 != 0 {
+        let gain = seq_sub(b32(p + 8), r64(t + T_UNA))
+        let most = seq_sub(r64(t + T_END), r64(t + T_UNA)) + (if has(t, HOST_FIN) { 1 } else { 0 })
+        if gain > 0 && gain <= most {
+            let full = RING - seq_sub(r64(t + T_END), r64(t + T_UNA)) < RING / 4
+            w64(t + T_UNA, b32(p + 8))
+            // After going back to resend, the guest may already hold what follows.
+            if seq_sub(r64(t + T_NXT), r64(t + T_UNA)) > most { w64(t + T_NXT, r64(t + T_UNA)) }
+            w64(t + T_TIME, Os.ticks())
+            unmark(t, 3 * DUP)
+            if full { w64(m + N_WAKE, 1) }
+        } else if gain == 0 && len == 0 && wnd == r64(t + T_WND) && r64(t + T_NXT) != r64(t + T_UNA) {
+            // The third duplicate means a segment was dropped: resend from there.
+            if r64(t + T_FLAGS) & (3 * DUP) == 2 * DUP { w64(t + T_NXT, r64(t + T_UNA)); mark(t, 3 * DUP) }
+            else if r64(t + T_FLAGS) & (3 * DUP) != 3 * DUP { w64(t + T_FLAGS, r64(t + T_FLAGS) + DUP) }
+        }
+        w64(t + T_WND, wnd)
+    }
+    if len > 0 || flags & 1 != 0 {
+        mark(t, ACK)
+        let old = seq_sub(r64(t + T_RCV), seq)
+        if old <= len && !has(t, GUEST_FIN) {
+            let free = RING - held(t)
+            let take = if len - old < free { len - old } else { free }
+            ring_copy(up_ring(m, t), r64(t + T_RCV), p + head + old, take, true)
+            w64(t + T_RCV, seq_add(r64(t + T_RCV), take))
+            if flags & 1 != 0 && old + take == len {
+                w64(t + T_RCV, seq_add(r64(t + T_RCV), 1))
+                mark(t, GUEST_FIN)
+            }
+        }
+        push_up(m, t)
+    }
+    if r64(t + T_STATE) == 2 { finish(t) }
+}
+
+/// Gives the host socket what the guest has sent.
+priv fn push_up(m: u64, t: u64) needs { std.Unsafe, Hv, Os, Net } {
+    while held(t) > 0 {
+        let at = r64(t + T_OUT) % RING
+        let n = if held(t) < RING - at { held(t) } else { RING - at }
+        let k = Os.write(r64(t + T_FD).to_i32(), up_ring(m, t) + at, n)
+        if k <= 0 {
+            if r32(Net.errno()) != 35 { abort(m, t) } else { w64(m + N_WAKE, 1) }
+            return
+        }
+        w64(t + T_OUT, seq_add(r64(t + T_OUT), k.to_u64()))
+    }
+    // Reopen a window that the guest has nearly used up.
+    if seq_sub(seq_add(r64(t + T_RCV), RING), r64(t + T_EDGE)) >= RING / 2 { mark(t, ACK) }
+    if has(t, GUEST_FIN) && !has(t, SHUT) {
+        mark(t, SHUT)
+        let _ = Net.shutdown(r64(t + T_FD).to_i32(), 1)
+    }
+}
+
+/// Closes a connection once both directions are finished and acknowledged.
+priv fn finish(t: u64) needs { std.Unsafe, Os } {
+    if has(t, SHUT) && has(t, HOST_FIN) && !has(t, ACK) && r64(t + T_UNA) == seq_add(r64(t + T_END), 1) { free_tcp(t) }
+}
+
+priv fn pull_down(m: u64, t: u64) needs { std.Unsafe, Hv, Os, Net } {
+    loop {
+        let used = seq_sub(r64(t + T_END), r64(t + T_UNA))
+        if used >= RING || has(t, HOST_FIN) { return }
+        let at = r64(t + T_END) % RING
+        let n = if RING - used < RING - at { RING - used } else { RING - at }
+        let k = Os.read(r64(t + T_FD).to_i32(), down_ring(m, t) + at, n)
+        if k < 0 {
+            if r32(Net.errno()) != 35 { abort(m, t) }
+            return
+        }
+        if used == 0 { w64(t + T_TIME, Os.ticks()) }
+        if k == 0 { mark(t, HOST_FIN) } else { w64(t + T_END, seq_add(r64(t + T_END), k.to_u64())) }
+    }
+}
+
+/// Sends one segment for `t` if it has anything to say.
+priv fn talk(m: u64, t: u64) -> bool needs { std.Unsafe, Hv, Os } {
+    if r64(t + T_STATE) == 3 { abort(m, t); return true }
+    if r64(t + T_STATE) != 2 { return false }
+    let nxt = r64(t + T_NXT)
+    let sent = seq_sub(nxt, r64(t + T_UNA))
+    let total = seq_sub(r64(t + T_END), r64(t + T_UNA))
+    // With everything and the FIN acknowledged, UNA is one past END.
+    if total != 0xffffffff && sent <= total {
+        let wnd = if has(t, PROBE) && r64(t + T_WND) == 0 { 1 } else { r64(t + T_WND) }
+        let n = total - sent
+        if n > r64(t + T_MSS) { n = r64(t + T_MSS) }
+        let open = wnd.saturating_sub(sent)
+        if n > open { n = open }
+        let last = has(t, HOST_FIN) && sent + n == total
+        if n > 0 || (last && total == sent) {
+            unmark(t, PROBE)
+            ring_copy(down_ring(m, t), nxt, m + M_NBUF + AT_L4 + 20, n, false)
+            if sent == 0 { w64(t + T_TIME, Os.ticks()) }
+            w64(t + T_NXT, seq_add(nxt, n + (if last { 1 } else { 0 })))
+            send_tcp(m, t, nxt, 0x10 | (if last { 1 } else { 0 }) | (if sent + n == total { 8 } else { 0 }), 20, n)
+            return true
+        }
+    }
+    if has(t, ACK) {
+        send_tcp(m, t, nxt, 0x10, 20, 0)
+        finish(t)
+        return true
+    }
+    false
+}
+
+/// Fills guest buffers: queued messages first, then TCP segments, one connection after another.
+priv fn pump(m: u64) needs { std.Unsafe, Hv, Os } {
+    while rx_ready(m) {
+        let head = r64(m + N_HEAD)
+        if head != r64(m + N_TAIL) {
+            let at = m + M_FIFO + head % FIFO
+            let n = r64(at)
+            if n == 0 { w64(m + N_HEAD, head + FIFO - head % FIFO); continue }
+            to_guest(m, at + 8, n)
+            w64(m + N_HEAD, head + ((n + 15) & ~7u64))
+            continue
+        }
+        let spoke = false
+        for i in 0..TCPS {
+            let k = (r64(m + N_NEXT) + i) % TCPS
+            if !spoke && talk(m, m + M_TCP + k * 0x80) {
+                spoke = true
+                w64(m + N_NEXT, k + 1)
+            }
+        }
+        if !spoke { return }
+    }
+}
+
+/// Queue 0 carries the guest's transmissions; queue 1 returns empty receive buffers.
+fn wifi_kick(m: u64, qi: u64) needs { std.Unsafe, Hv, Os, Net } {
+    let d = dev_at(m, WIFI_SLOT)
+    Os.lock(d + D_LOCK)
+    if qi == 0 {
+        let any = false
+        loop {
+            let head = q_pop(m, d + D_QUEUES)
+            if head == 0xffffffff { break }
+            any = true
+            q_walk(m, d + D_QUEUES, head) { h, len, w => if !w { from_radio(m, h, len) } }
+            q_push(m, d + D_QUEUES, head, 0)
+        }
+        if any { raise(m, WIFI_SLOT) }
+    }
+    pump(m)
+    let wake = r64(m + N_WAKE) != 0
+    w64(m + N_WAKE, 0)
+    Os.unlock(d + D_LOCK)
+    if wake { let _ = Os.write(r32(m + N_PIPE + 4).to_i32(), m + N_PIPE, 1) }
+}
+
+/// Host handles for a new process. Connections from a snapshot have lost their sockets.
+pub fn net_init(m: u64) needs { std.Unsafe, Os } {
+    for i in 0..TCPS { if r64(m + M_TCP + i * 0x80) != 0 { w64(m + M_TCP + i * 0x80, 3) } }
+    for i in 0..UDPS { w64(m + M_UDP + i * 0x40, 0) }
+    w64(m + N_RINGS, Os.mmap(0, TCPS * 2 * RING, 3, 0x1002, -1, 0))
+    let _ = Os.pipe(m + N_PIPE)
+    w64(m + N_BEACON, 0)
+}
+
+/// Waits for host sockets and timers. Runs on its own thread.
+pub fn net_loop(m: u64) needs { std.Unsafe, Hv, Os, Net } {
+    let _ = Os.qos(0x21, 0)
+    let d = dev_at(m, WIFI_SLOT)
+    let fds = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+    let who = fds + 0x2000
+    while true {
+        let n: u64 = 1
+        let busy = false
+        Os.lock(d + D_LOCK)
+        let now = Os.ticks()
+        w32(fds, r32(m + N_PIPE))
+        w32(fds + 4, 1)
+        for i in 0..TCPS {
+            let t = m + M_TCP + i * 0x80
+            if r64(t + T_STATE) == 1 || r64(t + T_STATE) == 2 {
+                let used = seq_sub(r64(t + T_END), r64(t + T_UNA))
+                let want: u64 = if r64(t + T_STATE) == 1 { 4 } else {
+                    (if !has(t, HOST_FIN) && RING - used >= RING / 4 { 1 } else { 0 }) | (if held(t) > 0 { 4 } else { 0 })
+                }
+                if r64(t + T_STATE) == 2 && r64(t + T_UNA) != seq_add(r64(t + T_END), 1) && (used > 0 || has(t, HOST_FIN)) { busy = true }
+                if want != 0 {
+                    w32(fds + 8 * n, r64(t + T_FD))
+                    w32(fds + 8 * n + 4, want)
+                    w64(who + 8 * n, t)
+                    n += 1
+                }
+            }
+        }
+        for i in 0..UDPS {
+            let u = m + M_UDP + i * 0x40
+            if r64(u + U_STATE) != 0 && now - r64(u + U_TIME) > 60000 * TICKS_MS { close_udp(u) }
+            if r64(u + U_STATE) != 0 {
+                if fifo_room(m) < FIFO / 2 { busy = true } else {
+                    w32(fds + 8 * n, r64(u + U_FD))
+                    w32(fds + 8 * n + 4, 1)
+                    w64(who + 8 * n, u)
+                    n += 1
+                }
+            }
+        }
+        Os.unlock(d + D_LOCK)
+        let _ = Os.poll(fds, n.to_u32(), if busy { 100 } else { 1000 })
+        if r16(fds + 6) != 0 { let _ = Os.read(r32(m + N_PIPE).to_i32(), who + 0x1000, 4096) }
+
+        Os.lock(d + D_LOCK)
+        for k in 1..n {
+            let events = r16(fds + 8 * k + 6)
+            let x = r64(who + 8 * k)
+            // The record may have been closed or reused while the lock was free.
+            if events == 0 || r64(x) == 0 || r64(x + T_FD) != r32(fds + 8 * k) { continue }
+            if x >= m + M_UDP { read_udp(m, x) }
+            else if r64(x + T_STATE) == 1 {
+                let v = m + M_NBUF + 0x1000
+                w32(v + 8, 4)
+                let _ = Net.getsockopt(r64(x + T_FD).to_i32(), 0xffff, 0x1007, v, v + 8)
+                if r32(v) != 0 { abort(m, x) } else {
+                    w64(x + T_STATE, 2)
+                    w64(x + T_UNA, seq_add(r64(x + T_UNA), 1))
+                    w64(x + T_NXT, r64(x + T_UNA))
+                    w64(x + T_END, r64(x + T_UNA))
+                    syn_ack(m, x)
+                }
+            } else {
+                if events & 4 != 0 { push_up(m, x) }
+                if r64(x + T_STATE) == 2 && events & 0x19 != 0 { pull_down(m, x) }
+            }
+        }
+        let later = Os.ticks()
+        for i in 0..TCPS {
+            let t = m + M_TCP + i * 0x80
+            // No progress for 300 ms: resend, or probe a closed window.
+            if r64(t + T_STATE) == 2 && later - r64(t + T_TIME) > 300 * TICKS_MS {
+                let used = seq_sub(r64(t + T_END), r64(t + T_UNA))
+                if used != 0xffffffff && (used > 0 || has(t, HOST_FIN)) {
+                    w64(t + T_NXT, r64(t + T_UNA))
+                    w64(t + T_TIME, later)
+                    mark(t, PROBE)
+                }
+            }
+        }
+        if r64(d + D_STATUS) & 4 != 0 && r64(m + N_RADIO) != 0 && later - r64(m + N_BEACON) > 990 * TICKS_MS {
+            w64(m + N_BEACON, later)
+            announce(m, 8, 0xffffffffffff)
+        }
+        pump(m)
+        Os.unlock(d + D_LOCK)
+    }
+}

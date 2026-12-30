@@ -130,6 +130,7 @@ priv fn deframe(s: u64) needs { std.Unsafe } {
         framed(s, "qemu.sf.lcd_density=420")
         framed(s, "qemu.hw.mainkeys=1")
         framed(s, "dalvik.vm.heapsize=576m")
+        framed(s, "net.wifi_mac_prefix=5554")
         framed(s, "\u{0}")
     } else if kind == K_SENSORS && text.starts_with("list-sensors") {
         framed(s, "0")

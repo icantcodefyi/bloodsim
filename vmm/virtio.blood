@@ -125,7 +125,7 @@ pub fn virtio_read(m: u64, slot: u64, off: u64, size: u64) -> u64 needs { std.Un
 priv fn put_lo(a: u64, v: u64) needs { std.Unsafe } { w64(a, (r64(a) & 0xffffffff00000000) | v) }
 priv fn put_hi(a: u64, v: u64) needs { std.Unsafe } { w64(a, (r64(a) & 0xffffffff) | (v << 32)) }
 
-pub fn virtio_write(m: u64, slot: u64, off: u64, value: u64) needs { std.Unsafe, Hv, Os } {
+pub fn virtio_write(m: u64, slot: u64, off: u64, value: u64) needs { std.Unsafe, Hv, Os, Net } {
     let d = dev_at(m, slot)
     let v = value & 0xffffffff
     if off == 0x50 { notify(m, slot, v); return }
@@ -164,7 +164,7 @@ pub fn virtio_write(m: u64, slot: u64, off: u64, value: u64) needs { std.Unsafe,
     Os.unlock(d + D_LOCK)
 }
 
-priv fn notify(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
+priv fn notify(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os, Net } {
     let d = dev_at(m, slot)
     if qi >= r64(d + D_NQ) { return }
     let id = r64(d + D_ID)
@@ -172,6 +172,7 @@ priv fn notify(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
     else if id == 4 { rng_kick(m, slot) }
     else if id == 18 && qi == 1 { status_kick(m, slot) }
     else if id == 19 { vsock_kick(m, slot, qi) }
+    else if id == 29 { wifi_kick(m, qi) }
 }
 
 /// Completes LED and similar output events, which have no effect here.
