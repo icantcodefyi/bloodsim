@@ -130,6 +130,14 @@ pub fn virtio_write(m: u64, slot: u64, off: u64, value: u64) needs { std.Unsafe,
     let v = value & 0xffffffff
     if off == 0x50 { notify(m, slot, v); return }
     Os.lock(d + D_LOCK)
+    if off >= 0x100 {
+        if r64(d + D_ID) == 18 && off < 0x102 {
+            w8(d + D_CONFIG + (off - 0x100), v)
+            input_select(d, slot == TOUCH_SLOT)
+        }
+        Os.unlock(d + D_LOCK)
+        return
+    }
     let q = d + D_QUEUES + (r64(d + D_QSEL) & 7) * 0x40
     if off == 0x64 { w64(d + D_ISR, r64(d + D_ISR) & ~v) }
     else if off == 0x14 { w64(d + D_FSEL, v) }
@@ -162,7 +170,22 @@ priv fn notify(m: u64, slot: u64, qi: u64) needs { std.Unsafe, Hv, Os } {
     let id = r64(d + D_ID)
     if id == 2 { blk_kick(m, slot) }
     else if id == 4 { rng_kick(m, slot) }
+    else if id == 18 && qi == 1 { status_kick(m, slot) }
     else if id == 19 { vsock_kick(m, slot, qi) }
+}
+
+/// Completes LED and similar output events, which have no effect here.
+fn status_kick(m: u64, slot: u64) needs { std.Unsafe, Hv, Os } {
+    let d = dev_at(m, slot)
+    let q = d + D_QUEUES + 0x40
+    Os.lock(d + D_LOCK)
+    loop {
+        let head = q_pop(m, q)
+        if head == 0xffffffff { break }
+        q_push(m, q, head, 0)
+    }
+    raise(m, slot)
+    Os.unlock(d + D_LOCK)
 }
 
 fn rng_kick(m: u64, slot: u64) needs { std.Unsafe, Hv, Os } {

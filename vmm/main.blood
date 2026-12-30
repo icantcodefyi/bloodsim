@@ -92,9 +92,11 @@ priv fn cold(m: u64, mem: u64, dir: str, cpus: u64, ram: u64) needs { std.Unsafe
     with_bootconfig(mut rd, std.sys.Fs.read_text("$dir/bootconfig.txt")?)
     copy_in(mem + 0x8000000, rd.view_of())
 
-    let slots: Vec<u64> = [0, 0x19, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f]
+    let slots: Vec<u64> = [0, 2, 3, 0x19, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f]
     add_dev(m, 0, 19, 0, 3)
     w64(dev_at(m, 0) + D_CONFIG, 3)
+    add_dev(m, TOUCH_SLOT, 18, 0, 2)
+    add_dev(m, KEYS_SLOT, 18, 0, 2)
     add_dev(m, 0x19, 4, 0, 1)
     for i in 0..5u64 { add_dev(m, 0x1b + i, 2, 0, 1) }
 
@@ -180,25 +182,61 @@ priv fn start(dir: str, port: u64, cpus: u64, ram: u64, restore: bool) needs { s
     control(m, dir)
 }
 
-/// Reads one-word commands from stdin: `save`, `stop`, `stats`.
+priv fn num(w: Vec<str>, i: u64) -> u64 { if i < w.len() { std.num.parse_u64(w[i]) ?? 0 } else { 0 } }
+
+/// Reads line commands from stdin: `save`, `stop`, `stats`, `key CODE`, `tap X Y`,
+/// `swipe X0 Y0 X1 Y1 MS`. Touch coordinates are 0..=32767.
 priv fn control(m: u64, dir: str) needs { std.Unsafe, Hv, HvSnap, Os } {
     let b = Os.mmap(0, PAGE, 3, 0x1002, -1, 0)
+    let line = std.bytes.Bytes.new()
     while true {
-        let n = Os.read(0, b, 64)
-        if n <= 0 {
+        if Os.read(0, b, 1) <= 0 {
             while true { let _ = Os.usleep(1000000) }
         }
-        let c = r16(b)
-        if c == 0x6173 {
+        let c = r8(b)
+        if c != 10 { line.push_byte(c.to_u8()) }
+        else {
+            command(m, dir, line.to_str() ?? "")
+            line.clear()
+        }
+    }
+}
+
+priv fn command(m: u64, dir: str, text: str) needs { std.Unsafe, Hv, HvSnap, Os } {
+    let w = text.split(" ")
+    match w[0] {
+        "save" => {
             let t = Os.ticks()
             try { save(m, dir)? } catch { Bad { what } => say("bloodsim: $what") }
             say("bloodsim: saved in ${(Os.ticks() - t) / 24000} ms")
-        } else if c == 0x7473 && r8(b + 2) == 'o' { Os.exit(0) }
-        else {
+        }
+        "stop" => Os.exit(0)
+        "stats" => {
             let exits: u64 = 0
             for i in 0..r64(m + M_NCPU) { exits += r64(m + M_CPUS + i * 0x20 + 24) }
             say("bloodsim: exits=$exits")
         }
+        "key" => {
+            key(m, num(w, 1), true)
+            let _ = Os.usleep(20000)
+            key(m, num(w, 1), false)
+        }
+        "tap" => {
+            touch(m, 0, num(w, 1), num(w, 2), true)
+            let _ = Os.usleep(40000)
+            touch(m, 0, 0, 0, false)
+        }
+        "swipe" => {
+            let steps = num(w, 5) / 8 + 1
+            for i in 0..steps + 1 {
+                let x = (num(w, 1) * (steps - i) + num(w, 3) * i) / steps
+                let y = (num(w, 2) * (steps - i) + num(w, 4) * i) / steps
+                touch(m, 0, x, y, true)
+                let _ = Os.usleep(8000)
+            }
+            touch(m, 0, 0, 0, false)
+        }
+        _ => say("bloodsim: unknown command: $text")
     }
 }
 

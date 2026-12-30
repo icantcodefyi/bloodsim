@@ -1,0 +1,80 @@
+/// virtio-input: a ten-finger touch screen and a key device.
+namespace vmm
+
+pub const TOUCH_SLOT: u64 = 2
+pub const KEYS_SLOT: u64 = 3
+/// Touch coordinates span 0..=32767 on both axes, whatever the display size.
+pub const TOUCH_MAX: u64 = 32767
+
+priv fn bit(cfg: u64, code: u64) needs { std.Unsafe } { w8(cfg + 8 + code / 8, r8(cfg + 8 + code / 8) | (1u64 << (code % 8))) }
+
+/// Fills the config window for the selector the driver just wrote.
+fn input_select(d: u64, touch: bool) needs { std.Unsafe, Os } {
+    let cfg = d + D_CONFIG
+    let _ = Os.memset(cfg + 2, 0, 134)
+    let sel = r8(cfg)
+    let sub = r8(cfg + 1)
+    let size: u64 = 0
+    if sel == 1 {
+        let name = if touch { "virtio_input_multi_touch_1" } else { "bloodsim keys" }
+        copy_in(cfg + 8, name)
+        size = name.len()
+    } else if sel == 0x10 && touch {
+        bit(cfg, 1)
+        size = 1
+    } else if sel == 0x11 && touch {
+        if sub == 1 { bit(cfg, 0x14a); size = 42 }
+        if sub == 3 {
+            for code in [0x2fu64, 0x30u64, 0x35u64, 0x36u64, 0x39u64, 0x3au64] { bit(cfg, code) }
+            size = 8
+        }
+    } else if sel == 0x11 && sub == 1 {
+        for code in 1..249u64 { bit(cfg, code) }
+        size = 32
+    } else if sel == 0x12 && touch {
+        let max: u64 = if sub == 0x2f { 9 } else if sub == 0x35 || sub == 0x36 { TOUCH_MAX } else if sub == 0x39 { 65535 } else if sub == 0x30 || sub == 0x3a { 1024 } else { 0 }
+        if max != 0 { w32(cfg + 12, max); size = 20 }
+    }
+    w8(cfg + 2, size)
+}
+
+/// Queues one evdev event; the interrupt goes out with SYN_REPORT.
+priv fn event(m: u64, slot: u64, kind: u64, code: u64, value: u64) needs { std.Unsafe, Hv, Os } {
+    let d = dev_at(m, slot)
+    let head = q_pop(m, d + D_QUEUES)
+    if head == 0xffffffff { return }
+    q_walk(m, d + D_QUEUES, head) { h, len, w =>
+        if w && len >= 8 { w16(h, kind); w16(h + 2, code); w32(h + 4, value) }
+    }
+    q_push(m, d + D_QUEUES, head, 8)
+    if kind == 0 { raise(m, slot) }
+}
+
+/// `x` and `y` are in 0..=TOUCH_MAX. `down` false lifts the finger.
+pub fn touch(m: u64, finger: u64, x: u64, y: u64, down: bool) needs { std.Unsafe, Hv, Os } {
+    let d = dev_at(m, TOUCH_SLOT)
+    Os.lock(d + D_LOCK)
+    event(m, TOUCH_SLOT, 3, 0x2f, finger)
+    if down {
+        event(m, TOUCH_SLOT, 3, 0x39, finger + 1)
+        event(m, TOUCH_SLOT, 3, 0x35, x)
+        event(m, TOUCH_SLOT, 3, 0x36, y)
+        event(m, TOUCH_SLOT, 3, 0x3a, 512)
+        event(m, TOUCH_SLOT, 3, 0x30, 64)
+        event(m, TOUCH_SLOT, 1, 0x14a, 1)
+    } else {
+        event(m, TOUCH_SLOT, 3, 0x39, 0xffffffff)
+        event(m, TOUCH_SLOT, 1, 0x14a, 0)
+    }
+    event(m, TOUCH_SLOT, 0, 0, 0)
+    Os.unlock(d + D_LOCK)
+}
+
+/// `code` is a Linux key code: 158 back, 102 home, 116 power.
+pub fn key(m: u64, code: u64, down: bool) needs { std.Unsafe, Hv, Os } {
+    let d = dev_at(m, KEYS_SLOT)
+    Os.lock(d + D_LOCK)
+    event(m, KEYS_SLOT, 1, code, if down { 1 } else { 0 })
+    event(m, KEYS_SLOT, 0, 0, 0)
+    Os.unlock(d + D_LOCK)
+}
